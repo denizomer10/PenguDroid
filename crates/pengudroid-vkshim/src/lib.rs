@@ -23,7 +23,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, clippy::missing_safety_doc)]
 
-use std::collections::{HashMap, HashSet};
+use pengudroid_gpu::{FastHashMap, FastHashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, OnceLock};
@@ -69,8 +69,6 @@ const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
 const VK_FORMAT_B8G8R8A8_SRGB: i32 = 50;
 const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: i32 = 0;
 
-const VK_PRESENT_MODE_IMMEDIATE_KHR: i32 = 0;
-const VK_PRESENT_MODE_FIFO_KHR: i32 = 2;
 
 const VK_IMAGE_TYPE_2D: i32 = 1;
 const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
@@ -692,10 +690,10 @@ unsafe impl Send for SwapchainRec {}
 
 #[derive(Default)]
 struct VkState {
-    instances: HashSet<usize>,
-    devices: HashMap<usize, DeviceRec>,
-    surfaces: HashMap<u64, SurfaceRec>,
-    swapchains: HashMap<u64, SwapchainRec>,
+    instances: FastHashSet<usize>,
+    devices: FastHashMap<usize, DeviceRec>,
+    surfaces: FastHashMap<u64, SurfaceRec>,
+    swapchains: FastHashMap<u64, SwapchainRec>,
     next_handle: u64,
     conn: Option<Connection>,
     connect_attempted: bool,
@@ -1136,7 +1134,7 @@ pub unsafe extern "C" fn vkCreateDevice(
     }
 
     // Query supported host device extensions so we only enable what exists.
-    let mut supported: HashSet<String> = HashSet::new();
+    let mut supported: FastHashSet<String> = FastHashSet::default();
     {
         let enum_dev = h.enum_device_exts;
         let mut cnt = 0u32;
@@ -1494,7 +1492,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     if pPresentModeCount.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let modes = [VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR];
+    let modes = pengudroid_gpu::advertised_present_modes();
     if pPresentModes.is_null() {
         *pPresentModeCount = modes.len() as u32;
         return VK_SUCCESS;

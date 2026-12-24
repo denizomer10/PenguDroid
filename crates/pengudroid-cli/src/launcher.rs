@@ -856,6 +856,23 @@ fn guest_root_for_bridge(bridge_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Prefer PenguDroid's own Rust ARM64 bridge when it has been built beside the CLI.
+fn find_own_arm64_bridge() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("PENGUDROID_OWN_ARM64_BRIDGE") {
+        let path = PathBuf::from(explicit);
+        return path.is_file().then_some(path);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("libpengudroid_arm64_bridge.so"));
+            candidates.push(dir.join("../lib/pengudroid/bridge/libpengudroid_arm64_bridge.so"));
+            candidates.push(dir.join("../lib/libpengudroid_arm64_bridge.so"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// Discover an installed ARM64 native-bridge directory (`libberberis_arm64.so`)
 /// next to the running binary or inside the cached AppImage tree.
 fn find_arm64_bridge_dir() -> Option<(PathBuf, Option<PathBuf>)> {
@@ -1155,16 +1172,20 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
             .map(|mut d| d.any(|e| e.ok().is_some_and(|f| f.path().extension().and_then(|x| x.to_str()) == Some("so"))))
             .unwrap_or(false);
     if x86_count == 0 && has_arm64 {
-        if let Some((bridge_dir, _guest_root)) = find_arm64_bridge_dir() {
+        let own_bridge = find_own_arm64_bridge();
+        let external = if own_bridge.is_none() { find_arm64_bridge_dir() } else { None };
+        if let Some(open_path) = own_bridge.or_else(|| external.map(|(bridge_dir, _guest_root)| {
             let staged_bridge = prefix.join("code_cache/bridge");
-            let cache_dir = prefix.join("code_cache");
             let bridge_so = staged_bridge.join("libberberis_arm64.so");
-            let src_bridge = bridge_dir.join("libberberis_arm64.so");
-            let open_path = if bridge_so.is_file() { &bridge_so } else { &src_bridge };
+            if bridge_so.is_file() { bridge_so } else { bridge_dir.join("libberberis_arm64.so") }
+        })) {
+            let cache_dir = prefix.join("code_cache");
+            let staged_bridge = cache_dir.join("bridge");
+            let _ = std::fs::create_dir_all(&staged_bridge);
             if let Ok(c_open) = std::ffi::CString::new(open_path.as_os_str().as_encoded_bytes()) {
                 unsafe { libc::dlopen(c_open.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
             }
-            match pengudroid_nativebridge::Translator::open(open_path) {
+            match pengudroid_nativebridge::Translator::open(&open_path) {
                 Err(e) => {
                     eprintln!("pengudroid vm: Translator::open({}) failed: {e}", open_path.display());
                     return 1;
@@ -1225,14 +1246,22 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
                         if st.2.contains(so_path) {
                             return Ok(());
                         }
+                        // (path, JNI_OnLoad trampoline if any, is_main_library)
+                        let mut on_loads: Vec<(String, *mut std::ffi::c_void, bool)> = Vec::new();
                         if let Some(parent) = Path::new(so_path).parent() {
                             for dep_name in ["libc++_shared.so", "libfmod.so", "libfmodstudio.so"] {
                                 let dep = parent.join(dep_name);
                                 let dep_str = dep.to_string_lossy().into_owned();
                                 if dep.is_file() && dep_str != so_path && !st.2.contains(&dep_str) {
                                     if let Ok(dep_lib) = st.0.load_library(&dep) {
+                                        // Dependencies need their JNI_OnLoad too:
+                                        // libfmod caches the JavaVM there and
+                                        // FMOD_System_Create fails with
+                                        // FMOD_ERR_INVALID_HANDLE (28) without it.
+                                        let ptr = st.0.jni_on_load(&dep_lib).ok().unwrap_or(std::ptr::null_mut());
                                         st.1.push(dep_lib);
-                                        st.2.insert(dep_str);
+                                        st.2.insert(dep_str.clone());
+                                        on_loads.push((dep_str, ptr, false));
                                     }
                                 }
                             }
@@ -1242,15 +1271,19 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
                             .load_library(Path::new(so_path))
                             .map_err(|e| format!("bridge load_library({so_path}): {e}"))?;
                         st.2.insert(so_path.to_string());
-                        let on_load_ptr = st.0.jni_on_load(&lib).ok();
+                        let on_load_ptr = st.0.jni_on_load(&lib).ok().unwrap_or(std::ptr::null_mut());
                         st.1.push(lib);
+                        on_loads.push((so_path.to_string(), on_load_ptr, true));
                         drop(st);
-                        if let Some(on_load_ptr) = on_load_ptr {
-                            type FnOnLoad = unsafe extern "C" fn(
-                                *mut std::ffi::c_void,
-                                *mut std::ffi::c_void,
-                            ) -> i32;
-                            let f: FnOnLoad = unsafe { std::mem::transmute(on_load_ptr) };
+                        type FnOnLoad = unsafe extern "C" fn(
+                            *mut std::ffi::c_void,
+                            *mut std::ffi::c_void,
+                        ) -> i32;
+                        for (path, ptr, is_main) in on_loads {
+                            if ptr.is_null() {
+                                continue;
+                            }
+                            let f: FnOnLoad = unsafe { std::mem::transmute(ptr) };
                             let ver = unsafe {
                                 f(
                                     pengudroid_dexvm::jni_host::java_vm_ptr(),
@@ -1258,7 +1291,12 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
                                 )
                             };
                             if ver < 0 {
-                                return Err(format!("JNI_OnLoad({so_path}) returned {ver}"));
+                                if is_main {
+                                    return Err(format!("JNI_OnLoad({path}) returned {ver}"));
+                                }
+                                eprintln!("pengudroid vm: JNI_OnLoad({path}) returned {ver} (dependency; continuing)");
+                            } else if std::env::var_os("PENGUDROID_ARM64_TRACE_IMPORTS").is_some() {
+                                eprintln!("[pengudroid-arm64] JNI_OnLoad({path}) -> {ver:#x}");
                             }
                         }
                         Ok(())
@@ -1289,8 +1327,13 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
                 }
             }
         } else {
-            eprintln!("pengudroid vm: ARM64 payload needs an explicit or bundled native bridge; no ART fallback is allowed");
-            return 1;
+            // Own-crate / DexVM path: never require an Android runtime image or an
+            // external translator. Continue into the Java application; native
+            // libraries that need ARM64 translation report their own load errors.
+            eprintln!(
+                "pengudroid vm: no ARM64 native bridge found; continuing with the DexVM Java path \
+                 (pure-DEX code runs, ARM64 .so libraries are unavailable)"
+            );
         }
     }
 

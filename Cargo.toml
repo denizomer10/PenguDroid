@@ -16,6 +16,12 @@ members = [
     "crates/pengudroid-shim",
     "crates/pengudroid-nativebridge",
     "crates/pengudroid-device",
+    "crates/pengudroid-audio",
+    "crates/pengudroid-video",
+    "crates/pengudroid-controller",
+    "crates/pengudroid-gpu",
+    "crates/pengudroid-arm64",
+    "crates/pengudroid-arm64-bridge",
 ]
 
 [workspace.package]
@@ -46,6 +52,10 @@ pengudroid-nativebridge = { path = "crates/pengudroid-nativebridge" }
 pengudroid-hostgpu = { path = "crates/pengudroid-hostgpu" }
 pengudroid-gleshim = { path = "crates/pengudroid-gleshim" }
 pengudroid-device = { path = "crates/pengudroid-device" }
+pengudroid-audio = { path = "crates/pengudroid-audio" }
+pengudroid-video = { path = "crates/pengudroid-video" }
+pengudroid-controller = { path = "crates/pengudroid-controller" }
+pengudroid-gpu = { path = "crates/pengudroid-gpu" }
 
 [profile.release]
 opt-level = 3

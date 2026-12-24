@@ -293,12 +293,7 @@ pub(super) fn monotonic_ns() -> i64 {
 }
 
 fn nonblocking(sink: &crate::Sink) -> bool {
-    use std::os::fd::AsRawFd;
-    let Some(pipe) = sink.stdin.as_ref() else { return false; };
-    unsafe {
-        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
-        flags >= 0 && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-    }
+    sink.writable_nonblocking()
 }
 
 fn start_pump_with(track: &Track, mut spawn_sink: impl FnMut(u32, u32) -> Option<crate::Sink> + Send + 'static) -> Result<(), i32> {
@@ -315,7 +310,6 @@ fn start_pump_with(track: &Track, mut spawn_sink: impl FnMut(u32, u32) -> Option
     let shared = Arc::clone(&track.shared);
     let (rate, channels, frame) = (track.rate, track.channels, track.sink_frame());
     let worker = std::thread::Builder::new().name("pengudroid-audio".into()).spawn(move || {
-        use std::io::Write;
         let mut sink = sink;
         let mut restarts = 0;
         loop {
@@ -351,9 +345,9 @@ fn start_pump_with(track: &Track, mut spawn_sink: impl FnMut(u32, u32) -> Option
                         continue;
                     }
                 }
-                let alive = matches!(sink.child.try_wait(), Ok(None));
+                let alive = sink.is_alive();
                 let result = if alive {
-                    sink.stdin.as_mut().unwrap().write(&chunk[offset..])
+                    sink.write_pcm(&chunk[offset..])
                 } else { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "audio sink exited")) };
                 match result {
                     Ok(n) if n > 0 => {
@@ -414,7 +408,7 @@ mod tests {
             .stdout(std::process::Stdio::null()).spawn().unwrap();
         let stdin = child.stdin.take();
         child.kill().unwrap(); child.wait().unwrap();
-        crate::Sink { child, stdin }
+        crate::Sink::pipe(child, stdin)
     }
     fn finish_pump(t: &Track, done: impl Fn(&Shared) -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -441,7 +435,7 @@ mod tests {
             if count.fetch_add(1, Ordering::SeqCst) == 0 { return Some(dead_sink()); }
             let mut child = std::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped())
                 .stdout(output.try_clone().unwrap()).spawn().unwrap();
-            let stdin = child.stdin.take(); Some(crate::Sink { child, stdin })
+            let stdin = child.stdin.take(); Some(crate::Sink::pipe(child, stdin))
         }).unwrap();
         assert!(finish_pump(&t, |sh| sh.played == (pcm.len() / 4) as u64 && std::fs::metadata(&path).unwrap().len() == pcm.len() as u64));
         let captured = std::fs::read(&path).unwrap(); std::fs::remove_file(path).unwrap();
@@ -492,7 +486,7 @@ mod tests {
         t.start_with(|_, _| {
             let mut child = std::process::Command::new("/bin/cat")
                 .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
-            let stdin = child.stdin.take(); Some(crate::Sink { child, stdin })
+            let stdin = child.stdin.take(); Some(crate::Sink::pipe(child, stdin))
         }).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert!(t.shared.lock().unwrap().occupied() > 0);

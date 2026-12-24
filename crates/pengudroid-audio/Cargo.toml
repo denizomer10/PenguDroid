@@ -1,0 +1,25 @@
+[package]
+name = "pengudroid-audio"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+authors.workspace = true
+description = "Low-latency native PCM output for PenguDroid: ALSA (Linux), Core Audio (macOS), WASAPI (Windows), AAudio (Android)."
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+] }
+
+[target.'cfg(all(windows, target_vendor = "uwp"))'.dependencies]
+windows-core = "0.62"

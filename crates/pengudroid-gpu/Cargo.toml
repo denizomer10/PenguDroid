@@ -1,0 +1,8 @@
+[package]
+name = "pengudroid-gpu"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform GPU policy, present-mode, zero-copy and memory-pool primitives for PenguDroid."

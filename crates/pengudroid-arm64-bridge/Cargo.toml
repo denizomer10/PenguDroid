@@ -1,0 +1,16 @@
+[package]
+name = "pengudroid-arm64-bridge"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "PenguDroid's own ARM64 NativeBridgeItf implementation and x86_64 trampoline generator."
+
+[lib]
+name = "pengudroid_arm64_bridge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pengudroid-arm64 = { path = "../pengudroid-arm64" }
+libc.workspace = true
+miniz_oxide.workspace = true

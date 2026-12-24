@@ -130,6 +130,7 @@ pub fn video_test(args: &[String]) -> i32 {
     let mut device = std::path::PathBuf::from("/dev/dri/renderD128");
     let mut verify = false;
     let mut broker = false;
+    let mut portable = false;
     let mut path = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -137,6 +138,7 @@ pub fn video_test(args: &[String]) -> i32 {
             "--device" => match args.next() { Some(p) => device = p.into(), None => return 2 },
             "--verify-gradient" => verify = true,
             "--broker" => broker = true,
+            "--portable" => portable = true,
             value if !value.starts_with('-') && path.is_none() => path = Some(value.to_owned()),
             _ => { eprintln!("unknown video-decode-test argument: {arg}"); return 2; }
         }
@@ -148,6 +150,39 @@ pub fn video_test(args: &[String]) -> i32 {
             return Err("access unit exceeds 16 MiB".into());
         }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if portable {
+            use pengudroid_video::{HostDecoder, VideoDecoder};
+            let mut decoder = <HostDecoder as VideoDecoder>::new_decoder();
+            let mut frames = 0u32;
+            let mut first_luma = None;
+            if let Some(frame) = decoder.decode(&bytes, (0, 0)) {
+                frames += 1;
+                first_luma = frame.y_plane.first().copied();
+                println!(
+                    "portable decoded: {}x{}, pts={:?}, y={} B, uv={} B (display_order={})",
+                    frame.width, frame.height, frame.pts, frame.y_plane.len(), frame.uv_plane.len(),
+                    <HostDecoder as VideoDecoder>::DISPLAY_ORDER
+                );
+            }
+            while let Some(frame) = decoder.finish() {
+                frames += 1;
+                if first_luma.is_none() { first_luma = frame.y_plane.first().copied(); }
+                println!(
+                    "portable drained: {}x{}, pts={:?}, y={} B, uv={} B",
+                    frame.width, frame.height, frame.pts, frame.y_plane.len(), frame.uv_plane.len()
+                );
+            }
+            if frames == 0 { return Err("no picture decoded by the portable decoder".into()); }
+            if verify {
+                match first_luma {
+                    Some(64) => println!("diagnostic readback: first luma=64, verified"),
+                    Some(v) => return Err(format!("gradient verification failed: luma={v}, expected 64")),
+                    None => return Err("decoded frame has no luma data".into()),
+                }
+            }
+            println!("portable decode: OK ({frames} frames)");
+            return Ok(());
+        }
         if broker {
             if verify { return Err("--verify-gradient uses diagnostic readback; run it without --broker".into()); }
             return video_broker_test(&bytes, &device);

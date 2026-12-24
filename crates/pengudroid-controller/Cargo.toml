@@ -1,0 +1,29 @@
+[package]
+name = "pengudroid-controller"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform native gamepad input and haptics for PenguDroid: evdev (Linux), GameController (macOS), XInput+WinRT (Windows), Android input queue."
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Gaming_Input",
+  "Win32_System_WinRT",
+] }
+windows-sys = { version = "0.61", features = [
+  "Win32_UI_Input_XboxController",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.4"
+ndk-context = "0.1"

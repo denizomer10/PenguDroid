@@ -20,6 +20,7 @@ pengudroid-input.workspace = true
 pengudroid-device.workspace = true
 pengudroid-socket.workspace = true
 pengudroid-hostgpu.workspace = true
+pengudroid-audio.workspace = true
 libc.workspace = true
 wayland-client = { workspace = true, optional = true }
 wayland-protocols = { workspace = true, optional = true }

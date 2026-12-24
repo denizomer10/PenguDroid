@@ -10,9 +10,9 @@
 
 </div>
 
-PenguDroid runs Android applications as Linux processes through two Java execution paths. **Pengu** uses our own DEX interpreter, JNI host and core Java/Android implementations, without ART or framework JARs. It is experimental and has substantial compatibility gaps. The optional **ART** backend uses real Android runtime/framework components and carries the existing application evidence below. ARM64 native libraries use the Digitalis / Berberis bridge; graphics use the host GPU and Wayland, and audio uses PipeWire.
+PenguDroid runs Android applications as Linux processes through its own **Pengu** runtime: an independent DEX interpreter, JNI host and core Java/Android implementations, without an Android runtime image, ART or framework JARs. ARM64 native libraries use the Digitalis / Berberis bridge; graphics use the host GPU and Wayland, audio uses the native backends in `pengudroid-audio` (ALSA/PipeWire, Core Audio, WASAPI, AAudio), and video/input/GPU policy are provided by the portable `pengudroid-video`, `pengudroid-controller` and `pengudroid-gpu` crates. ARM64 native libraries run through PenguDroid's own `pengudroid-arm64` interpreter/bridge crates, with no external translator or Android runtime image required.
 
-The target is Android 17 / API 37 on x86_64 Linux. No booted Android VM, container, root access or Android kernel is required. A component-based ART installation still contains Android binaries; an independent Pengu profile excludes them. See [the dependency audit and independent build](docs/INDEPENDENT_RUNTIME.md).
+The target is x86_64 Linux; no booted Android VM, container, root access, Android kernel or Android runtime image is required. See [the dependency audit and independent build](docs/INDEPENDENT_RUNTIME.md) and [ported infrastructure](docs/PORTED_INFRASTRUCTURE.md).
 
 ## Android compatibility index
 
@@ -20,9 +20,9 @@ The target is Android 17 / API 37 on x86_64 Linux. No booted Android VM, contain
 
 This is a scoped audit, **not a whole-Android completion percentage**. JNI wiring includes partial/no-op handlers; a passing foundation scenario covers only its named regression test. Runtime observations list missing calls, not every possible missing API. See the [machine-readable index](docs/compatibility/index.json), [limitations](docs/LIMITATIONS.md) and [architecture](docs/ARCHITECTURE.md).
 
-`pengudroid compat-index` reports the current binary's JNI table and ART/framework mappings. `PENGUDROID_COMPAT_REPORT=/path/report.json` records a Pengu launch when it returns. `PENGUDROID_VM_STRICT=1` rejects unresolved Java calls.
+`pengudroid compat-index` reports the current binary's JNI table and legacy ART/framework mappings. `PENGUDROID_COMPAT_REPORT=/path/report.json` records a Pengu launch when it returns. `PENGUDROID_VM_STRICT=1` rejects unresolved Java calls.
 
-**ZZZ 3.3.0 is not yet working independently.** Pengu loads its DEX and ARM64 engine libraries without ART/framework, and now runs real worker threads, Looper queues and Unity nativeRender calls. SDK resource/UI, service and reflection gaps still block a verified playable result. The ART path reaches the login background; the blank SDK overlay is still unresolved. No responsive login or gameplay claim is made. [Details and remaining work](docs/INDEPENDENT_RUNTIME.md#zzz-330-result-and-remaining-work).
+**ZZZ 3.3.0 is not yet working independently.** Pengu loads its DEX and ARM64 engine libraries without ART/framework, and now runs real worker threads, Looper queues and Unity nativeRender calls. SDK resource/UI, service and reflection gaps still block a verified playable result. No responsive login or gameplay claim is made. [Details and remaining work](docs/INDEPENDENT_RUNTIME.md#zzz-330-result-and-remaining-work).
 
 ## Independent Pengu profile
 
@@ -34,7 +34,11 @@ This is a scoped audit, **not a whole-Android completion percentage**. JNI wirin
 
 The ordinary build keeps its existing `auto` backend selection to preserve compatibility. `PENGUDROID_BACKEND=pengu` selects the independent path explicitly. The published 0.3.0 component AppImage described below is the ART compatibility profile, not an independent DexVM release.
 
-## Hosted ART application evidence — real screenshots
+## Historical application evidence — real screenshots
+
+The screenshots below were captured with earlier ART-backed builds and are retained as
+provenance only. The architecture and active development target is the independent
+Pengu DexVM runtime; no Android runtime image, ART or framework JARs are required.
 
 ### Genshin Impact 7.2.0 — historical NVIDIA validation
 
@@ -124,19 +128,29 @@ tree. The host payload is 71.3% smaller than the original API-37 tree; an option
 ARM64 provider also replaces the separate guest sysroot. `--with-modules STORE`
 bundles the providers for offline AppImage first-run setup.
 
+## Cross-platform native infrastructure
+
+The audio, video, controller and GPU policy layers ported from DivaX Native live in
+`pengudroid-audio`, `pengudroid-video`, `pengudroid-controller` and `pengudroid-gpu`, with
+per-OS backends for Linux, macOS, Windows and Android. See
+[PORTED_INFRASTRUCTURE.md](docs/PORTED_INFRASTRUCTURE.md) for APIs, environment variables,
+integration points and the Beach Buggy Racing 2 runtime prerequisites.
+
 ## What runs underneath
 
 ```mermaid
 flowchart LR
-    APK[Android package] --> ART[Android ART: Java / Kotlin]
+    APK[Android package] --> DEX[Pengu DexVM: own DEX interpreter + JNI]
     APK --> ARM[Digitalis / Berberis: ARM64 natives]
-    ART --> SHIM[Bionic and Android API compatibility]
+    DEX --> SHIM[PenguDroid native ABI shims]
     ARM --> SHIM
-    SHIM --> BROKER[PenguDroid daemon: Binder, windows, audio]
-    SHIM --> GL[Host EGL / GLES]
-    GL --> GPU[Host GPU and Wayland]
+    SHIM --> GPU[Host GPU: EGL / Vulkan + GPU policy]
+    SHIM --> BROKER[PenguDroid daemon: windows, shared memory, input]
     BROKER --> GPU
-    BROKER --> AUDIO[PipeWire]
+    GPU --> WAYLAND[Wayland compositor]
+    SHIM --> AUDIO[pengudroid-audio: ALSA / CoreAudio / WASAPI / AAudio]
+    SHIM --> VIDEO[pengudroid-video: FFmpeg / VideoToolbox / MediaCodec]
+    SHIM --> INPUT[pengudroid-controller: evdev / GameController / XInput+WinRT / Android]
 ```
 
 The host implements the framework contracts that normally come from Android services: package metadata, activity lifecycle, surfaces, input, networking and audio. The daemon brokers shared resources while applications remain ordinary host processes. Game controllers are covered in [CONTROLLERS.md](docs/CONTROLLERS.md). See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the boundaries and [NATIVE_BRIDGE.md](docs/NATIVE_BRIDGE.md) for ARM64 translation.
@@ -144,8 +158,10 @@ The host implements the framework contracts that normally come from Android serv
 ## Compatibility boundaries
 
 - The screenshots prove specific application versions on the stated hardware. They are not a general Android compatibility certification or a performance benchmark.
+- ARM64 native libraries require the verified native bridge, guest support and host C++ support; pure-DEX applications run on DexVM without it.
+- Historical release notes below describe older ART-backed artifacts; the current target is the independent DexVM path and requires no Android runtime image.
 - A working Wayland/GPU environment is required. An X11-only desktop is not the tested path.
-- WebView uses the runtime's actual Chromium provider through the hosted framework. Its in-process configuration is a compatibility path, not Android's isolated renderer-service architecture.
+- WebView support still needs an embedded Chromium provider and is not complete in the independent DexVM path.
 - Google Play services, billing, DRM, device integrity, cameras and hardware-dependent APIs are not full Android implementations. Purchases and protected-service compatibility are not claimed.
 - Hardware video decoding depends on the host GPU and backend; software decoding remains relevant. See [HARDWARE_VIDEO.md](docs/HARDWARE_VIDEO.md).
 - Games can require large additional downloads and may change behavior after an update. PenguDroid does not include commercial APKs, game data or user credentials.
@@ -177,7 +193,7 @@ cargo test --workspace --offline
 python3 -B -m unittest discover -s tools
 ```
 
-Some integration tests need the local Android runtime, graphics session or pinned native toolchain. Release verification must additionally exercise the packaged artifact from an unrelated working directory with a fresh user cache, verify runtime download/preparation and relaunch, and test real application launch/stop. Source-tree test results alone do not prove that an AppImage contains all of its dependencies.
+Some integration tests need the local graphics session or pinned native toolchain. Release verification must additionally exercise the packaged artifact from an unrelated working directory with a fresh user cache and test real DexVM application launch/stop; no Android runtime image download or provisioning is part of the target path. Source-tree test results alone do not prove that an AppImage contains all of its dependencies.
 
 ## Documentation and license
 

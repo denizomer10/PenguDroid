@@ -2984,11 +2984,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengudroid-arm64"
+version = "0.3.0"
+
+[[package]]
+name = "pengudroid-arm64-bridge"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "miniz_oxide 0.8.9",
+ "pengudroid-arm64",
+]
+
+[[package]]
+name = "pengudroid-audio"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "pengudroid-cli"
 version = "0.3.0"
 dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
+ "pengudroid-audio",
  "pengudroid-dexvm",
  "pengudroid-elf",
  "pengudroid-hostgpu",
@@ -2997,8 +3020,21 @@ dependencies = [
  "pengudroid-proto",
  "pengudroid-runtime",
  "pengudroid-socket",
+ "pengudroid-video",
  "roxmltree",
  "serde_json",
+]
+
+[[package]]
+name = "pengudroid-controller"
+version = "0.3.0"
+dependencies = [
+ "jni-sys 0.4.1",
+ "libc",
+ "ndk-context",
+ "objc2 0.6.5",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3006,6 +3042,7 @@ name = "pengudroid-daemon"
 version = "0.3.0"
 dependencies = [
  "libc",
+ "pengudroid-audio",
  "pengudroid-device",
  "pengudroid-hostgpu",
  "pengudroid-input",
@@ -3041,6 +3078,10 @@ dependencies = [
  "pengudroid-proto",
  "pengudroid-socket",
 ]
+
+[[package]]
+name = "pengudroid-gpu"
+version = "0.3.0"
 
 [[package]]
 name = "pengudroid-gui"
@@ -3093,6 +3134,7 @@ version = "0.3.0"
 dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
+ "pengudroid-audio",
  "pengudroid-device",
  "pengudroid-proto",
  "pengudroid-runtime",
@@ -3108,10 +3150,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengudroid-video"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "libloading",
+]
+
+[[package]]
 name = "pengudroid-vkshim"
 version = "0.3.0"
 dependencies = [
  "libc",
+ "pengudroid-gpu",
  "pengudroid-proto",
  "pengudroid-socket",
 ]

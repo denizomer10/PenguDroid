@@ -63,6 +63,7 @@ pub fn builtin_interfaces(class:&str)->&'static [&'static str] {
         | "Ljava/util/concurrent/AbstractExecutorService;" => &["Ljava/util/concurrent/ExecutorService;", "Ljava/util/concurrent/Executor;"],
         "Ljava/util/concurrent/ExecutorService;" | "Ljava/util/concurrent/ScheduledExecutorService;" => &["Ljava/util/concurrent/Executor;"],
         "Ljava/util/List;" | "Ljava/util/Set;" | "Ljava/util/Queue;"=>&["Ljava/util/Collection;"],
+        "Ljava/util/ListIterator;"=>&["Ljava/util/Iterator;"],
         "Ljava/util/Collection;"=>&["Ljava/lang/Iterable;"],
         "Ljava/util/Deque;"=>&["Ljava/util/Queue;"],
         "Ljava/lang/Thread;"=>&["Ljava/lang/Runnable;"],
@@ -97,6 +98,7 @@ pub fn is_builtin_interface(class: &str) -> bool {
             | "Ljava/util/concurrent/ConcurrentMap;"
             | "Ljava/util/RandomAccess;"
             | "Ljava/util/Iterator;"
+            | "Ljava/util/ListIterator;"
             | "Ljava/lang/Iterable;"
             | "Ljava/lang/Runnable;"
             | "Ljava/lang/Cloneable;"
@@ -1923,11 +1925,14 @@ pub fn try_invoke_builtin(
             | "Ljava/util/concurrent/ConcurrentHashMap;",
             "put",
         ) => {
+            let original_key = args.get(1).cloned().unwrap_or(Value::Ref(None));
             let key = args.get(1).map(|v| value_to_string(heap, v)).unwrap_or_default();
             let val = args.get(2).cloned().unwrap_or(Value::Ref(None));
             let prev = if let Some(id) = args.first().and_then(|v| v.as_ref()) {
                 if let Some(HeapObject::Map(map)) = heap.get_mut(id) {
-                    map.insert(key, val).unwrap_or(Value::Ref(None))
+                    let old = map.insert(key.clone(), val).unwrap_or(Value::Ref(None));
+                    heap.remember_map_key(id, key, original_key);
+                    old
                 } else {
                     Value::Ref(None)
                 }
@@ -2030,11 +2035,13 @@ pub fn try_invoke_builtin(
         ) => {
             let key = args.get(1).map(|v| value_to_string(heap, v)).unwrap_or_default();
             let prev = if let Some(id) = args.first().and_then(|v| v.as_ref()) {
-                if let Some(HeapObject::Map(map)) = heap.get_mut(id) {
+                let old = if let Some(HeapObject::Map(map)) = heap.get_mut(id) {
                     map.remove(&key).unwrap_or(Value::Ref(None))
                 } else {
                     Value::Ref(None)
-                }
+                };
+                heap.forget_map_key(id, &key);
+                old
             } else {
                 Value::Ref(None)
             };
@@ -2051,6 +2058,7 @@ pub fn try_invoke_builtin(
                 if let Some(HeapObject::Map(map)) = heap.get_mut(id) {
                     map.clear();
                 }
+                heap.forget_map_keys(id);
             }
             Ok(BuiltinResult::Handled(Value::Void))
         }
@@ -2095,29 +2103,34 @@ pub fn try_invoke_builtin(
             | "Ljava/util/concurrent/ConcurrentHashMap;",
             "entrySet" | "keySet" | "values",
         ) => {
-            let pairs: Vec<(String, Value)> = args
+            let (map_id, pairs): (Option<usize>, Vec<(String, Value)>) = args
                 .first()
                 .and_then(|v| v.as_ref())
                 .and_then(|id| match heap.get(id) {
                     Some(HeapObject::Map(map)) => {
-                        Some(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                        Some((Some(id), map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
                     }
                     _ => None,
                 })
-                .unwrap_or_default();
+                .unwrap_or((None, Vec::new()));
+            let key_value = |heap: &mut Heap, map_id: Option<usize>, k: &str| -> Value {
+                map_id
+                    .and_then(|id| heap.map_key_value(id, k))
+                    .unwrap_or_else(|| Value::Ref(Some(heap.new_string(k.to_string()))))
+            };
             let items = match method_name {
                 "values" => pairs.into_iter().map(|(_, v)| v).collect(),
                 "keySet" => pairs
                     .into_iter()
-                    .map(|(k, _)| Value::Ref(Some(heap.new_string(k))))
+                    .map(|(k, _)| key_value(heap, map_id, &k))
                     .collect(),
                 _ => pairs
                     .into_iter()
                     .map(|(k, v)| {
-                        let k_id = heap.new_string(k);
+                        let kv = key_value(heap, map_id, &k);
                         let e_id = heap.new_instance("Ljava/util/AbstractMap$SimpleEntry;");
                         if let Some(HeapObject::Instance { fields, .. }) = heap.get_mut(e_id) {
-                            fields.insert("key".into(), Value::Ref(Some(k_id)));
+                            fields.insert("key".into(), kv);
                             fields.insert("value".into(), v);
                         }
                         Value::Ref(Some(e_id))

@@ -20,7 +20,6 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{c_char, c_void};
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -145,9 +144,9 @@ impl Stream {
         if sink.is_none() {
             *sink = crate::spawn_sink(self.rate as u32, self.channels as u32);
         }
-        if let Some(stdin) = sink.as_mut().and_then(|s| s.stdin.as_mut()) {
+        if let Some(output) = sink.as_mut() {
             // A player that exited is not fatal to the app; the frames are lost.
-            let _ = stdin.write_all(&pcm);
+            let _ = output.write_pcm(&pcm);
         }
         self.written.fetch_add(frames as i64, Ordering::AcqRel);
         frames

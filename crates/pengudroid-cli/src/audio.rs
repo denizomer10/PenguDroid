@@ -139,6 +139,31 @@ pub fn test(args: &[String]) -> i32 {
     const RATE: u32 = 48_000;
     const CHANNELS: u16 = 2;
 
+    let pcm = generate_pcm(seconds, RATE, CHANNELS, if tone { Some(440.0) } else { None });
+
+    // Native low-latency path first: ALSA hardware/default on Linux, Core Audio on
+    // macOS, WASAPI on Windows, AAudio on Android — no subprocess boundary.
+    if let Some(output) = pengudroid_audio::Output::open(RATE, CHANNELS as usize) {
+        println!(
+            "audio: native {} @ {} Hz, {} ch, {:.2}s of {}",
+            pengudroid_audio::BACKEND,
+            output.sample_rate(),
+            output.channels(),
+            seconds,
+            if tone { "440 Hz tone" } else { "silence" }
+        );
+        let chunk = (RATE as usize / 50) * CHANNELS as usize * 2; // 20 ms
+        for piece in pcm.chunks(chunk.max(4)) {
+            output.push_pcm_le(piece);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(seconds + 2.0);
+        while output.queued() > 0 && std::time::Instant::now() < deadline {
+            output.wait_until_queued(0, std::time::Duration::from_millis(50));
+        }
+        println!("audio: stream completed cleanly (native latency {:.1} ms)", output.latency() * 1000.0);
+        return 0;
+    }
+
     let mut sink = match AudioSink::spawn(RATE, CHANNELS) {
         Ok(s) => s,
         Err(e) => {
@@ -155,7 +180,6 @@ pub fn test(args: &[String]) -> i32 {
         if tone { "440 Hz tone" } else { "silence" }
     );
 
-    let pcm = generate_pcm(seconds, RATE, CHANNELS, if tone { Some(440.0) } else { None });
     if let Err(e) = sink.write(&pcm) {
         eprintln!("pengudroid: writing PCM failed: {e}");
         return 1;

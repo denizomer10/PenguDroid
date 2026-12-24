@@ -4992,7 +4992,6 @@ extern "C" fn pengudroid_init() {
 //
 // `SL_IID_*` are opaque interface identifiers; callers only pass them back to
 // us, so unique non-null values suffice (they are never dereferenced).
-use std::io::Write as _;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
 const SL_RESULT_SUCCESS: u32 = 0;
@@ -5230,19 +5229,89 @@ enum ObjKind {
     AudioPlayer = 2,
 }
 
-/// Both `ChildStdin` and `Child` are dropped by `Sink`'s `Drop`.
-struct Sink {
-    child: Child,
-    pub(crate) stdin: Option<ChildStdin>,
+/// A PCM sink: either the low-latency native host device ([`pengudroid_audio::Output`])
+/// or the historical child-process fallback (`pw-cat` / `aplay`).
+pub(crate) struct Sink {
+    mode: SinkMode,
+}
+
+enum SinkMode {
+    Direct(pengudroid_audio::Output),
+    Pipe { child: Child, stdin: Option<ChildStdin> },
+}
+
+impl Sink {
+    pub(crate) fn pipe(child: Child, stdin: Option<ChildStdin>) -> Self {
+        Self {
+            mode: SinkMode::Pipe { child, stdin },
+        }
+    }
+
+    pub(crate) fn direct(output: pengudroid_audio::Output) -> Self {
+        Self {
+            mode: SinkMode::Direct(output),
+        }
+    }
+
+    /// Whether the sink can accept a write without blocking for long. The
+    /// direct backend paces itself inside `write`.
+    pub(crate) fn writable_nonblocking(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        match &self.mode {
+            SinkMode::Direct(_) => true,
+            SinkMode::Pipe { stdin: Some(pipe), .. } => unsafe {
+                let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+                flags >= 0
+                    && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+            },
+            SinkMode::Pipe { stdin: None, .. } => false,
+        }
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        match &mut self.mode {
+            SinkMode::Direct(_) => true,
+            SinkMode::Pipe { child, .. } => matches!(child.try_wait(), Ok(None)),
+        }
+    }
+
+    /// Write raw interleaved S16 LE PCM. The direct path paces to the sound
+    /// device so the caller advances its playback head in real time.
+    pub(crate) fn write_pcm(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match &mut self.mode {
+            SinkMode::Direct(output) => {
+                let channels = output.channels().max(1);
+                let target = (output.sample_rate() as usize * 40 / 1000).max(64);
+                output.wait_until_queued(target, std::time::Duration::from_millis(200));
+                let pushed = output.push_pcm_le(bytes);
+                // One stereo frame is 4 bytes; a partial final sample is ignored.
+                let written = (bytes.len() / (2 * channels)) * 2 * channels;
+                let _ = pushed;
+                Ok(written)
+            }
+            SinkMode::Pipe { stdin: Some(stdin), .. } => {
+                use std::io::Write;
+                stdin.write(bytes).map(|n| {
+                    let _ = stdin.flush();
+                    n
+                })
+            }
+            SinkMode::Pipe { stdin: None, .. } => {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed"))
+            }
+        }
+    }
 }
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        // Closing stdin signals EOF; kill+wait guarantees we reap even if the
-        // player ignores EOF (e.g. pw-cat waiting on a stalled server).
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let SinkMode::Pipe { child, stdin } = &mut self.mode {
+            // Closing stdin signals EOF; kill+wait guarantees we reap even if the
+            // player ignores EOF (e.g. pw-cat waiting on a stalled server).
+            drop(stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -5765,8 +5834,14 @@ fn host_sink_command(program: &str) -> Command {
     command
 }
 
-/// Spawn `pw-cat` (preferred) or `aplay` reading S16 PCM from stdin.
+/// Open the low-latency native host output, falling back to spawning
+/// `pw-cat` (preferred) or `aplay` reading S16 PCM from stdin.
 pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
+    // Direct host audio first: no subprocess boundary, hardware ALSA where
+    // available, Core Audio on macOS, WASAPI on Windows, AAudio on Android.
+    if let Some(output) = pengudroid_audio::Output::open(rate, channels as usize) {
+        return Some(Sink::direct(output));
+    }
     let rate = rate.to_string();
     let channels = channels.to_string();
 
@@ -5789,7 +5864,7 @@ pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
 
     let mut child = child;
     let stdin = child.stdin.take();
-    Some(Sink { child, stdin })
+    Some(Sink::pipe(child, stdin))
 }
 
 unsafe extern "C" fn bq_enqueue(
@@ -5814,11 +5889,8 @@ unsafe extern "C" fn bq_enqueue(
 
     let bytes = std::slice::from_raw_parts(p_buffer as *const u8, size as usize);
     if let Some(sink) = obj.sink.as_mut() {
-        if let Some(stdin) = sink.stdin.as_mut() {
-            // A broken pipe (player exited) is not fatal to the app.
-            let _ = stdin.write_all(bytes);
-            let _ = stdin.flush();
-        }
+        // A broken pipe or a vanished device is not fatal to the app.
+        let _ = sink.write_pcm(bytes);
     }
 
     obj.bq_count = obj.bq_count.saturating_add(1);

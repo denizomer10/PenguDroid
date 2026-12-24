@@ -15,8 +15,17 @@ use std::io::Write;
 use std::os::fd::{OwnedFd, RawFd};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::ashmem::AshmemRegion;
+
+/// Which output backend a connection's ring writes to.
+enum SinkBackend {
+    /// Direct native device output (ALSA on Linux, Core Audio, WASAPI, AAudio).
+    Direct(pengudroid_audio::Output),
+    /// Historical subprocess pipe to `pw-cat`/`aplay`.
+    Pipe(AudioSink),
+}
 
 /// Frames per ring segment (≈21 ms at 48 kHz).
 const RING_FRAMES: u32 = 1024;
@@ -35,8 +44,8 @@ pub struct AudioBroker {
     pub channels: u16,
     /// Shared ring the guest writes PCM into.
     ring: AshmemRegion,
-    /// Lazily-started pipe to `pw-cat`/`aplay`.
-    sink: Mutex<Option<AudioSink>>,
+    /// Lazily-started output backend (native device first, pipe fallback).
+    sink: Mutex<Option<SinkBackend>>,
 }
 
 /// A running playback stream draining raw PCM into the sound server.
@@ -132,29 +141,46 @@ impl AudioBroker {
         if end > size {
             return Err(format!("audio range {offset}+{len} exceeds ring size {size}"));
         }
-        let backend = self
-            .pump_backend
-            .ok_or_else(|| "no audio sink available (pw-cat/aplay missing)".to_string())?;
+        // Ring layout is what the guest wrote: interleaved S16 LE.
+        let bytes = {
+            let map = self.ring.map_mut().map_err(|e| format!("audio ring map: {e}"))?;
+            map.as_slice()[offset as usize..end as usize].to_vec()
+        };
 
         let mut guard = self.sink.lock().map_err(|_| "audio sink lock poisoned".to_string())?;
         if guard.is_none() {
-            *guard = Some(AudioSink::spawn(self.sample_rate, self.channels)?);
-            crate::info!("audio: sink started ({backend})");
+            if let Some(output) =
+                pengudroid_audio::Output::open(self.sample_rate, self.channels as usize)
+            {
+                crate::info!("audio: sink started (native {})", pengudroid_audio::BACKEND);
+                *guard = Some(SinkBackend::Direct(output));
+            } else {
+                let backend = self
+                    .pump_backend
+                    .ok_or_else(|| "no audio sink available (native device and pw-cat/aplay missing)".to_string())?;
+                *guard = Some(SinkBackend::Pipe(AudioSink::spawn(self.sample_rate, self.channels)?));
+                crate::info!("audio: sink started ({backend})");
+            }
         }
-        let map = self.ring.map_mut().map_err(|e| format!("audio ring map: {e}"))?;
-        let bytes = &map.as_slice()[offset as usize..end as usize];
-        guard
-            .as_mut()
-            .expect("sink just created")
-            .write(bytes)
-            .map_err(|e| format!("audio write: {e}"))
+        match guard.as_mut().expect("sink just created") {
+            SinkBackend::Direct(output) => {
+                // Pace the ring writer to the device so one burst does not overflow
+                // the lock-free ring (it holds about 0.34 s at 48 kHz stereo).
+                let target = (self.sample_rate as usize * 40 / 1000).max(64);
+                output.wait_until_queued(target, Duration::from_millis(200));
+                output.push_pcm_le(&bytes);
+                Ok(())
+            }
+            SinkBackend::Pipe(sink) => sink.write(&bytes).map_err(|e| format!("audio write: {e}")),
+        }
     }
 
     pub fn describe(&self) -> String {
         format!(
-            "PipeWire {}, sink {} @ {}Hz/{}ch",
+            "PipeWire {}, native {}, sink {} @ {}Hz/{}ch",
             if self.pipewire_available { "available" } else { "missing" },
-            self.pump_backend.unwrap_or("unavailable"),
+            pengudroid_audio::BACKEND,
+            self.pump_backend.unwrap_or("native/pipe-fallback"),
             self.sample_rate,
             self.channels
         )

@@ -132,6 +132,9 @@ pub struct Heap {
     class_objects: HashMap<String, ObjId>,
     utf16_strings: HashMap<ObjId, Vec<u16>>,
     instance_classes: HashMap<ObjId, String>,
+    /// Original key objects for map entries whose string form is only a hash key
+    /// (e.g. Class keys in Room's type-converter maps).
+    map_key_values: HashMap<ObjId, HashMap<String, Value>>,
 }
 
 impl Heap {
@@ -143,6 +146,7 @@ impl Heap {
             class_objects: HashMap::new(),
             utf16_strings: HashMap::new(),
             instance_classes: HashMap::new(),
+            map_key_values: HashMap::new(),
         }
     }
 
@@ -159,6 +163,24 @@ impl Heap {
     /// Backing storage can change in a builtin constructor; Java class identity
     /// remains the class of the allocated instance (e.g. LinkedHashMap).
     pub fn class_name(&self,id:ObjId)->Option<&str>{self.get(id).map(|object|self.instance_classes.get(&id).map(String::as_str).unwrap_or_else(||object.class_name()))}
+
+    pub fn remember_map_key(&mut self, map_id: ObjId, key_text: String, key_value: Value) {
+        if key_value.as_ref().is_some() || matches!(key_value, Value::Int(_) | Value::Long(_)) {
+            self.map_key_values.entry(map_id).or_default().insert(key_text, key_value);
+        }
+    }
+
+    pub fn map_key_value(&self, map_id: ObjId, key_text: &str) -> Option<Value> {
+        self.map_key_values.get(&map_id).and_then(|m| m.get(key_text)).cloned()
+    }
+
+    pub fn forget_map_key(&mut self, map_id: ObjId, key_text: &str) {
+        if let Some(m) = self.map_key_values.get_mut(&map_id) { m.remove(key_text); }
+    }
+
+    pub fn forget_map_keys(&mut self, map_id: ObjId) {
+        self.map_key_values.remove(&map_id);
+    }
 
     pub fn get_mut(&mut self, id: ObjId) -> Option<&mut HeapObject> {
         self.objects.get_mut(id).and_then(|o| o.as_mut())
