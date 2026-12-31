@@ -18,6 +18,6 @@ pub mod interpreter;
 pub use cpu::Cpu;
 pub use elf::{Elf64Error, LoadedModule, SymbolResolver, load_elf64};
 pub use interpreter::{
-    Fault, FaultKind, Hooks, Step, step,
+    Fault, FaultKind, Hooks, InstCache, Step, step,
 };
 pub use memory::{GuestMemory, Memory, MemoryError, PAGE_SIZE};

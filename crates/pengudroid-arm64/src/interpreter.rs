@@ -113,6 +113,109 @@ pub trait Hooks {
 
 impl Hooks for () {}
 
+const L1_SIZE: usize = 4096;
+const L1_MASK: usize = L1_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    pc: u64,
+    instr: u32,
+    group: u8,
+}
+
+/// Lock-free direct-mapped L1 decoded-instruction cache (inspired by FEX's
+/// `LookupCache` L1 table). Eliminates `GuestMemory::fetch_u32` and top-level
+/// encoding classification on hot-loop hits.
+pub struct InstCache {
+    entries: Box<[CacheEntry; L1_SIZE]>,
+}
+
+impl Default for InstCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstCache {
+    pub fn new() -> Self {
+        Self {
+            entries: vec![CacheEntry { pc: u64::MAX, instr: 0, group: 0xFF }; L1_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        for e in self.entries.iter_mut() {
+            e.pc = u64::MAX;
+        }
+    }
+
+    #[inline(always)]
+    pub fn step_cached<H: Hooks + ?Sized>(
+        &mut self,
+        cpu: &mut Cpu,
+        memory: &mut GuestMemory,
+        hooks: &mut H,
+    ) -> Result<Step, Fault> {
+        let pc = cpu.pc;
+        if pc & 3 != 0 {
+            return Err(Fault::pc_alignment(pc, 0, pc));
+        }
+        let slot = ((pc >> 2) as usize) & L1_MASK;
+        let entry = &mut self.entries[slot];
+        let (instr, group) = if entry.pc == pc {
+            (entry.instr, entry.group)
+        } else {
+            let instr = match memory.fetch_u32(pc) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(Fault::memory(
+                        pc,
+                        0,
+                        pc,
+                        4,
+                        false,
+                        format!("instruction fetch failed: {e}"),
+                    ));
+                }
+            };
+            let group = match (instr >> 25) & 0xF {
+                0b1000 | 0b1001 => 0,
+                0b1010 | 0b1011 => 1,
+                0b0100 | 0b0110 | 0b1100 | 0b1110 => 2,
+                0b0101 | 0b1101 => 3,
+                0b0111 | 0b1111 => 4,
+                _ => 5,
+            };
+            entry.pc = pc;
+            entry.instr = instr;
+            entry.group = group;
+            (instr, group)
+        };
+        hooks.on_instruction(cpu, pc, instr);
+        cpu.pc = pc.wrapping_add(4);
+        match group {
+            0 => { if let Some(r) = exec_dp_immediate(cpu, pc, instr) { return r; } }
+            1 => { if let Some(r) = exec_branch_system(cpu, memory, hooks, pc, instr) { return r; } }
+            2 => { if let Some(r) = exec_load_store(cpu, memory, pc, instr) { return r; } }
+            3 => { if let Some(r) = exec_dp_register(cpu, pc, instr) { return r; } }
+            4 => {
+                if let Some(r) = exec_fp_simd(cpu, memory, pc, instr) { return r; }
+                if let Some(r) = exec_load_store(cpu, memory, pc, instr) { return r; }
+            }
+            _ => {}
+        }
+        if let Some(res) = exec_load_store(cpu, memory, pc, instr) { return res; }
+        if let Some(res) = exec_dp_immediate(cpu, pc, instr) { return res; }
+        if let Some(res) = exec_dp_register(cpu, pc, instr) { return res; }
+        if let Some(res) = exec_branch_system(cpu, memory, hooks, pc, instr) { return res; }
+        if let Some(res) = exec_fp_simd(cpu, memory, pc, instr) { return res; }
+        Err(Fault::unsupported(pc, instr, "unrecognised or unsupported instruction"))
+    }
+}
+
 /// Execute one instruction at `cpu.pc`.
 pub fn step<H: Hooks + ?Sized>(
     cpu: &mut Cpu,
