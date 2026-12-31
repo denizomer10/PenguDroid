@@ -261,18 +261,49 @@ pub fn jni_env_ptr() -> *mut c_void {
         t[172] = jni_new_object_array as *const () as usize;
         t[173] = jni_get_object_array_element as *const () as usize;
         t[174] = jni_set_object_array_element as *const () as usize;
+        t[175] = jni_new_boolean_array as *const () as usize;
         t[176] = jni_new_byte_array as *const () as usize;
+        t[177] = jni_new_char_array as *const () as usize;
         t[178] = jni_new_short_array as *const () as usize;
         t[179] = jni_new_int_array as *const () as usize;
+        t[180] = jni_new_long_array as *const () as usize;
+        t[181] = jni_new_float_array as *const () as usize;
+        t[182] = jni_new_double_array as *const () as usize;
+        t[183] = jni_get_boolean_array_elements as *const () as usize;
         t[184] = jni_get_byte_array_elements as *const () as usize;
+        t[185] = jni_get_char_array_elements as *const () as usize;
         t[186] = jni_get_short_array_elements as *const () as usize;
         t[187] = jni_get_int_array_elements as *const () as usize;
+        t[188] = jni_get_long_array_elements as *const () as usize;
+        t[189] = jni_get_float_array_elements as *const () as usize;
+        t[190] = jni_get_double_array_elements as *const () as usize;
+        t[191] = jni_release_array_elements_noop as *const () as usize;
         t[192] = jni_release_byte_array_elements as *const () as usize;
+        t[193] = jni_release_array_elements_noop as *const () as usize;
         t[194] = jni_release_short_array_elements as *const () as usize;
         t[195] = jni_release_int_array_elements as *const () as usize;
+        t[196] = jni_release_array_elements_noop as *const () as usize;
+        t[197] = jni_release_array_elements_noop as *const () as usize;
+        t[198] = jni_release_array_elements_noop as *const () as usize;
+        t[199] = jni_get_boolean_array_region as *const () as usize;
+        t[200] = jni_get_byte_array_region as *const () as usize;
+        t[201] = jni_get_char_array_region as *const () as usize;
+        t[202] = jni_get_short_array_region as *const () as usize;
+        t[203] = jni_get_int_array_region as *const () as usize;
+        t[204] = jni_get_long_array_region as *const () as usize;
+        t[205] = jni_get_float_array_region as *const () as usize;
+        t[206] = jni_get_double_array_region as *const () as usize;
+        t[207] = jni_set_boolean_array_region as *const () as usize;
         t[208] = jni_set_byte_array_region as *const () as usize;
+        t[209] = jni_set_char_array_region as *const () as usize;
         t[210] = jni_set_short_array_region as *const () as usize;
         t[211] = jni_set_int_array_region as *const () as usize;
+        t[212] = jni_set_long_array_region as *const () as usize;
+        t[213] = jni_set_float_array_region as *const () as usize;
+        t[214] = jni_set_double_array_region as *const () as usize;
+        t[222] = jni_get_primitive_array_critical as *const () as usize;
+        t[223] = jni_release_primitive_array_critical as *const () as usize;
+        t[232] = jni_get_object_ref_type as *const () as usize;
         t[215] = jni_register_natives as *const () as usize;
         t[216] = jni_unregister_natives as *const () as usize;
         t[217] = jni_monitor_enter as *const () as usize;
@@ -1010,6 +1041,121 @@ unsafe extern "C" fn jni_new_short_array(_env: *mut c_void, len: c_int) -> *mut 
     st.heap
         .new_array("[S", len.max(0) as usize)
         .unwrap_or(0) as *mut c_void
+}
+
+macro_rules! jni_new_prim_array {
+    ($fn_name:ident, $desc:literal) => {
+        unsafe extern "C" fn $fn_name(_env: *mut c_void, len: c_int) -> *mut c_void {
+            let mut st = jni_state().lock().unwrap();
+            st.heap.new_array($desc, len.max(0) as usize).unwrap_or(0) as *mut c_void
+        }
+    };
+}
+jni_new_prim_array!(jni_new_boolean_array, "[Z");
+jni_new_prim_array!(jni_new_char_array, "[C");
+jni_new_prim_array!(jni_new_long_array, "[J");
+jni_new_prim_array!(jni_new_float_array, "[F");
+jni_new_prim_array!(jni_new_double_array, "[D");
+
+macro_rules! jni_get_prim_elems {
+    ($fn_name:ident, $variant:ident, $ty:ty) => {
+        unsafe extern "C" fn $fn_name(_env: *mut c_void, arr: *mut c_void, is_copy: *mut u8) -> *mut $ty {
+            if !is_copy.is_null() { *is_copy = 0; }
+            if arr.is_null() { return std::ptr::null_mut(); }
+            let mut st = jni_state().lock().unwrap();
+            match st.heap.get_mut(arr as ObjId) {
+                Some(HeapObject::Array { data: ArrayData::$variant(v), .. }) => v.as_mut_ptr() as *mut $ty,
+                _ => std::ptr::null_mut(),
+            }
+        }
+    };
+}
+jni_get_prim_elems!(jni_get_boolean_array_elements, Boolean, u8);
+jni_get_prim_elems!(jni_get_char_array_elements, Char, u16);
+jni_get_prim_elems!(jni_get_long_array_elements, Long, i64);
+jni_get_prim_elems!(jni_get_float_array_elements, Float, f32);
+jni_get_prim_elems!(jni_get_double_array_elements, Double, f64);
+
+unsafe extern "C" fn jni_release_array_elements_noop(_env: *mut c_void, _arr: *mut c_void, _elems: *mut c_void, _mode: c_int) {}
+
+macro_rules! jni_get_prim_region {
+    ($fn_name:ident, $variant:ident, $ty:ty) => {
+        unsafe extern "C" fn $fn_name(_env: *mut c_void, arr: *mut c_void, start: c_int, len: c_int, buf: *mut $ty) {
+            if arr.is_null() || buf.is_null() || start < 0 || len < 0 { return; }
+            let st = jni_state().lock().unwrap();
+            if let Some(HeapObject::Array { data: ArrayData::$variant(v), .. }) = st.heap.get(arr as ObjId) {
+                let s = start as usize;
+                let n = (len as usize).min(v.len().saturating_sub(s));
+                std::ptr::copy_nonoverlapping(v[s..s + n].as_ptr() as *const $ty, buf, n);
+            }
+        }
+    };
+}
+jni_get_prim_region!(jni_get_boolean_array_region, Boolean, u8);
+jni_get_prim_region!(jni_get_byte_array_region, Byte, i8);
+jni_get_prim_region!(jni_get_char_array_region, Char, u16);
+jni_get_prim_region!(jni_get_short_array_region, Short, i16);
+jni_get_prim_region!(jni_get_int_array_region, Int, i32);
+jni_get_prim_region!(jni_get_long_array_region, Long, i64);
+jni_get_prim_region!(jni_get_float_array_region, Float, f32);
+jni_get_prim_region!(jni_get_double_array_region, Double, f64);
+
+macro_rules! jni_set_prim_region {
+    ($fn_name:ident, $variant:ident, $ty:ty, $dst_ty:ty) => {
+        unsafe extern "C" fn $fn_name(_env: *mut c_void, arr: *mut c_void, start: c_int, len: c_int, buf: *const $ty) {
+            if arr.is_null() || buf.is_null() || start < 0 || len < 0 { return; }
+            let src = std::slice::from_raw_parts(buf, len as usize);
+            let mut st = jni_state().lock().unwrap();
+            if let Some(HeapObject::Array { data: ArrayData::$variant(v), .. }) = st.heap.get_mut(arr as ObjId) {
+                let s = start as usize;
+                let n = src.len().min(v.len().saturating_sub(s));
+                for i in 0..n {
+                    v[s + i] = src[i] as $dst_ty;
+                }
+            }
+        }
+    };
+}
+jni_set_prim_region!(jni_set_char_array_region, Char, u16, u16);
+jni_set_prim_region!(jni_set_long_array_region, Long, i64, i64);
+jni_set_prim_region!(jni_set_float_array_region, Float, f32, f32);
+jni_set_prim_region!(jni_set_double_array_region, Double, f64, f64);
+
+unsafe extern "C" fn jni_set_boolean_array_region(_env: *mut c_void, arr: *mut c_void, start: c_int, len: c_int, buf: *const u8) {
+    if arr.is_null() || buf.is_null() || start < 0 || len < 0 { return; }
+    let src = std::slice::from_raw_parts(buf, len as usize);
+    let mut st = jni_state().lock().unwrap();
+    if let Some(HeapObject::Array { data: ArrayData::Boolean(v), .. }) = st.heap.get_mut(arr as ObjId) {
+        let s = start as usize;
+        let n = src.len().min(v.len().saturating_sub(s));
+        for i in 0..n { v[s + i] = src[i] != 0; }
+    }
+}
+
+unsafe extern "C" fn jni_get_primitive_array_critical(_env: *mut c_void, arr: *mut c_void, is_copy: *mut u8) -> *mut c_void {
+    if !is_copy.is_null() { *is_copy = 0; }
+    if arr.is_null() { return std::ptr::null_mut(); }
+    let mut st = jni_state().lock().unwrap();
+    match st.heap.get_mut(arr as ObjId) {
+        Some(HeapObject::Array { data, .. }) => match data {
+            ArrayData::Boolean(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Byte(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Char(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Short(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Int(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Long(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Float(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Double(v) => v.as_mut_ptr() as *mut c_void,
+            ArrayData::Object(_) => std::ptr::null_mut(),
+        },
+        _ => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn jni_release_primitive_array_critical(_env: *mut c_void, _arr: *mut c_void, _carray: *mut c_void, _mode: c_int) {}
+
+unsafe extern "C" fn jni_get_object_ref_type(_env: *mut c_void, obj: *mut c_void) -> c_int {
+    if obj.is_null() { 0 /* JNIInvalidRefType */ } else { 1 /* JNILocalRefType */ }
 }
 
 unsafe extern "C" fn jni_new_int_array(_env: *mut c_void, len: c_int) -> *mut c_void {
