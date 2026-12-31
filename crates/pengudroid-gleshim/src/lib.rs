@@ -3106,6 +3106,7 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         finish();
     }
     dump_frame_once(surface, host);
+    present_x11_window(surface, host);
     let rec = &mut *(surface as *mut SurfaceRec);
     // An empty translucent DecorView over a Vulkan SurfaceView swaps all-zero
     // RGBA frames; skip creating a separate transparent desktop toplevel for it
@@ -3393,6 +3394,162 @@ unsafe fn dump_frame_once(surface: EGLSurface, host: &Host) {
         Ok(()) => eprintln!("[gleshim] wrote {} ({w}x{h})", path.display()),
         Err(e) => eprintln!("[gleshim] cannot write {}: {e}", path.display()),
     }
+}
+
+/// Optional zero-dependency X11 window presentation (`PENGUDROID_X11_WINDOW=1`).
+/// Loads `libX11.so.6` dynamically and blits each swapped GLES surface frame
+/// into a real mapped X11 window on `DISPLAY`.
+unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("PENGUDROID_X11_WINDOW").is_some()) {
+        return;
+    }
+    let Some(read_pixels) = host.gl_read_pixels else {
+        return;
+    };
+
+    type XDisplay = c_void;
+    type XVisual = c_void;
+    type XWindow = std::ffi::c_ulong;
+    type XGC = *mut c_void;
+    type XImage = c_void;
+
+    struct X11State {
+        dpy: *mut XDisplay,
+        win: XWindow,
+        gc: XGC,
+        visual: *mut XVisual,
+        depth: i32,
+        w: usize,
+        h: usize,
+        x_create_image: unsafe extern "C" fn(*mut XDisplay, *mut XVisual, u32, i32, i32, *mut u8, u32, u32, i32, i32) -> *mut XImage,
+        x_put_image: unsafe extern "C" fn(*mut XDisplay, XWindow, XGC, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32,
+        x_flush: unsafe extern "C" fn(*mut XDisplay) -> i32,
+        x_pending: unsafe extern "C" fn(*mut XDisplay) -> i32,
+        x_next_event: unsafe extern "C" fn(*mut XDisplay, *mut u8) -> i32,
+        rgba: Vec<u8>,
+        bgrx: Vec<u8>,
+    }
+    unsafe impl Send for X11State {}
+
+    static STATE: OnceLock<Mutex<Option<X11State>>> = OnceLock::new();
+    let rec = &*(surface as *const SurfaceRec);
+    let (w, h) = (rec.w as usize, rec.h as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let mut guard = STATE.get_or_init(|| {
+        extern "C" {
+            fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        let lib_name = b"libX11.so.6\0";
+        let lib = dlopen(lib_name.as_ptr() as *const c_char, 2 /* RTLD_NOW */);
+        if lib.is_null() {
+            eprintln!("[gleshim] X11 window requested, but libX11.so.6 could not be loaded");
+            return Mutex::new(None);
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let p = dlsym(lib, concat!($name, "\0").as_ptr() as *const c_char);
+                if p.is_null() {
+                    eprintln!("[gleshim] X11 missing symbol {}", $name);
+                    return Mutex::new(None);
+                }
+                std::mem::transmute::<*mut c_void, $ty>(p)
+            }};
+        }
+        let x_init_threads = sym!("XInitThreads", unsafe extern "C" fn() -> i32);
+        let x_open_display = sym!("XOpenDisplay", unsafe extern "C" fn(*const c_char) -> *mut XDisplay);
+        let x_default_screen = sym!("XDefaultScreen", unsafe extern "C" fn(*mut XDisplay) -> i32);
+        let x_root_window = sym!("XRootWindow", unsafe extern "C" fn(*mut XDisplay, i32) -> XWindow);
+        let x_default_visual = sym!("XDefaultVisual", unsafe extern "C" fn(*mut XDisplay, i32) -> *mut XVisual);
+        let x_default_depth = sym!("XDefaultDepth", unsafe extern "C" fn(*mut XDisplay, i32) -> i32);
+        let x_default_gc = sym!("XDefaultGC", unsafe extern "C" fn(*mut XDisplay, i32) -> XGC);
+        let x_create_simple_window = sym!(
+            "XCreateSimpleWindow",
+            unsafe extern "C" fn(*mut XDisplay, XWindow, i32, i32, u32, u32, u32, std::ffi::c_ulong, std::ffi::c_ulong) -> XWindow
+        );
+        let x_store_name = sym!("XStoreName", unsafe extern "C" fn(*mut XDisplay, XWindow, *const c_char) -> i32);
+        let x_map_window = sym!("XMapWindow", unsafe extern "C" fn(*mut XDisplay, XWindow) -> i32);
+        let x_flush = sym!("XFlush", unsafe extern "C" fn(*mut XDisplay) -> i32);
+        let x_pending = sym!("XPending", unsafe extern "C" fn(*mut XDisplay) -> i32);
+        let x_next_event = sym!("XNextEvent", unsafe extern "C" fn(*mut XDisplay, *mut u8) -> i32);
+        let x_create_image = sym!(
+            "XCreateImage",
+            unsafe extern "C" fn(*mut XDisplay, *mut XVisual, u32, i32, i32, *mut u8, u32, u32, i32, i32) -> *mut XImage
+        );
+        let x_put_image = sym!(
+            "XPutImage",
+            unsafe extern "C" fn(*mut XDisplay, XWindow, XGC, *mut XImage, i32, i32, i32, i32, u32, u32) -> i32
+        );
+
+        x_init_threads();
+        let dpy = x_open_display(std::ptr::null());
+        if dpy.is_null() {
+            eprintln!("[gleshim] X11 XOpenDisplay failed (is DISPLAY set?)");
+            return Mutex::new(None);
+        }
+        let screen = x_default_screen(dpy);
+        let root = x_root_window(dpy, screen);
+        let visual = x_default_visual(dpy, screen);
+        let depth = x_default_depth(dpy, screen);
+        let gc = x_default_gc(dpy, screen);
+        let win = x_create_simple_window(dpy, root, 64, 64, w as u32, h as u32, 0, 0, 0);
+        let title = b"PenguDroid\0";
+        x_store_name(dpy, win, title.as_ptr() as *const c_char);
+        x_map_window(dpy, win);
+        x_flush(dpy);
+        eprintln!("[gleshim] opened X11 window 0x{win:x} ({w}x{h}, depth={depth})");
+        Mutex::new(Some(X11State {
+            dpy, win, gc, visual, depth, w, h,
+            x_create_image, x_put_image, x_flush, x_pending, x_next_event,
+            rgba: vec![0u8; w * h * 4],
+            bgrx: vec![0u8; w * h * 4],
+        }))
+    }).lock().unwrap();
+
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if st.w != w || st.h != h {
+        st.w = w;
+        st.h = h;
+        st.rgba.resize(w * h * 4, 0);
+        st.bgrx.resize(w * h * 4, 0);
+    }
+
+    read_pixels(0, 0, w as i32, h as i32, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, st.rgba.as_mut_ptr() as *mut c_void);
+    // Flip vertically (GL bottom-left -> X11 top-left) and convert RGBA -> BGRX.
+    for y in 0..h {
+        let src_row = (h - 1 - y) * w * 4;
+        let dst_row = y * w * 4;
+        for x in 0..w {
+            let si = src_row + x * 4;
+            let di = dst_row + x * 4;
+            st.bgrx[di] = st.rgba[si + 2];     // B
+            st.bgrx[di + 1] = st.rgba[si + 1]; // G
+            st.bgrx[di + 2] = st.rgba[si];     // R
+            st.bgrx[di + 3] = 0xFF;            // X
+        }
+    }
+    let img = (st.x_create_image)(
+        st.dpy, st.visual, st.depth as u32, 2 /* ZPixmap */, 0,
+        st.bgrx.as_mut_ptr(), w as u32, h as u32, 32, (w * 4) as i32,
+    );
+    if !img.is_null() {
+        (st.x_put_image)(st.dpy, st.win, st.gc, img, 0, 0, 0, 0, w as u32, h as u32);
+        // XDestroyImage is a macro calling `img->f.destroy_image(img)`; avoid freeing our Vec
+        // by leaving data owned by `st.bgrx` and freeing only the XImage header via libc `free`.
+        extern "C" { fn free(p: *mut c_void); }
+        free(img);
+    }
+    let mut ev = [0u8; 192];
+    while (st.x_pending)(st.dpy) > 0 {
+        (st.x_next_event)(st.dpy, ev.as_mut_ptr());
+    }
+    (st.x_flush)(st.dpy);
 }
 
 #[no_mangle]
