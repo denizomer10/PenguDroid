@@ -1475,6 +1475,10 @@ impl Runtime {
         let jit_enabled = use_jit();
         let trace_tick = trace_tick();
         let jit_stats = std::env::var_os("PENGUDROID_ARM64_JIT_STATS").is_some();
+        let miss_hist_on = std::env::var_os("PENGUDROID_ARM64_MISS_HIST").is_some();
+        let mut miss_hist: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        let mut miss_pc_hist: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        let mut miss_hist_next: u64 = 10_000_000;
         let mut jit_misses: u64 = 0;
         let mut jit_insns: u64 = 0;
         let mut interp_insns: u64 = 0;
@@ -1653,6 +1657,28 @@ impl Runtime {
                                 break;
                             }
                             jit_misses += 1;
+                            if miss_hist_on {
+                                let mpc = cpu.pc;
+                                *miss_pc_hist.entry(mpc).or_insert(0) += 1;
+                                if let Ok(ins) = self.memory.fetch_u32(mpc) {
+                                    *miss_hist.entry(ins).or_insert(0) += 1;
+                                }
+                                if jit_misses >= miss_hist_next {
+                                    miss_hist_next += 20_000_000;
+                                    let mut top_op: Vec<(u32, u64)> = miss_hist.iter().map(|(&k, &v)| (k, v)).collect();
+                                    top_op.sort_by(|a, b| b.1.cmp(&a.1));
+                                    let mut top_pc: Vec<(u64, u64)> = miss_pc_hist.iter().map(|(&k, &v)| (k, v)).collect();
+                                    top_pc.sort_by(|a, b| b.1.cmp(&a.1));
+                                    eprintln!("[miss-hist] total_misses={jit_misses}");
+                                    for (op, cnt) in top_op.iter().take(12) {
+                                        eprintln!("  op=0x{op:08x} cnt={cnt}");
+                                    }
+                                    for (p, cnt) in top_pc.iter().take(10) {
+                                        let ins = self.memory.fetch_u32(*p).unwrap_or(0);
+                                        eprintln!("  pc=0x{p:x} op=0x{ins:08x} cnt={cnt}");
+                                    }
+                                }
+                            }
                         }
                         interp_insns += 1;
                         let r = inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks);

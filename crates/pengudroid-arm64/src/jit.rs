@@ -1214,7 +1214,7 @@ impl Emitter {
             return Ok(None);
         }
         // AND / ORR / EOR / ANDS (shifted register, any shift, N == 0)
-        if (instr & 0x1FE0_0000) == 0x0A00_0000 {
+        if (instr & 0x1F20_0000) == 0x0A00_0000 {
             let sf = (instr >> 31) != 0;
             let shift = (instr >> 22) & 3;
             let imm6 = (instr >> 10) & 0x3F;
@@ -1243,6 +1243,99 @@ impl Emitter {
                 _ => unreachable!(),
             }
             self.store_rax(rd, sf, false);
+            return Ok(None);
+        }
+        // BFM (BFXIL, BFI) — bitfield move (opc == 1)
+        if (instr & 0x7F80_0000) == 0x3300_0000 {
+            let sf = (instr >> 31) != 0;
+            let n = (instr >> 22) & 1;
+            if (sf && n == 0) || (!sf && n != 0) { return Err(()); }
+            let immr = (instr >> 16) & 0x3F;
+            let imms = (instr >> 10) & 0x3F;
+            let bits = if sf { 64 } else { 32 };
+            if immr >= bits || imms >= bits { return Err(()); }
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            if imms >= immr {
+                // BFXIL: rd[width-1:0] = rn[imms:immr]
+                let width = imms - immr + 1;
+                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                self.load_rax(rn, sf, false);
+                if immr != 0 {
+                    if sf {
+                        self.bytes(&[0x48, 0xC1, 0xE8, immr as u8]);
+                    } else {
+                        self.bytes(&[0xC1, 0xE8, immr as u8]);
+                    }
+                }
+                self.mov_rcx_imm64(mask);
+                self.bytes(&[0x48, 0x21, 0xC8]); // and rax, rcx (extracted src)
+                self.bytes(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                self.load_rax(rd, sf, false);
+                self.mov_rcx_imm64(!mask);
+                self.bytes(&[0x48, 0x21, 0xC8]); // and rax, !mask
+                self.bytes(&[0x4C, 0x09, 0xC0]); // or rax, r8
+                self.store_rax(rd, sf, false);
+                return Ok(None);
+            } else {
+                // BFI: rd[shift+width-1:shift] = rn[width-1:0]
+                let width = imms + 1;
+                let shift = bits - immr;
+                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                self.load_rax(rn, sf, false);
+                self.mov_rcx_imm64(mask);
+                self.bytes(&[0x48, 0x21, 0xC8]); // and rax, mask
+                if sf {
+                    self.bytes(&[0x48, 0xC1, 0xE0, shift as u8]);
+                } else {
+                    self.bytes(&[0xC1, 0xE0, shift as u8]);
+                }
+                self.bytes(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                self.load_rax(rd, sf, false);
+                self.mov_rcx_imm64(!(mask << shift));
+                self.bytes(&[0x48, 0x21, 0xC8]); // and rax, !(mask << shift)
+                self.bytes(&[0x4C, 0x09, 0xC0]); // or rax, r8
+                self.store_rax(rd, sf, false);
+                return Ok(None);
+            }
+        }
+        // Scalar FP unary: FMOV / FABS / FNEG (f32 / f64, bit-exact integer bit ops)
+        if (instr & 0xFF3E_7C00) == 0x1E20_4000 {
+            let ftype = (instr >> 22) & 3;
+            let is64 = match ftype {
+                0 => false,
+                1 => true,
+                _ => return Err(()),
+            };
+            let opc = (instr >> 15) & 3;
+            if opc > 2 { return Err(()); }
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // mov rax, [r15 + V_OFF + rn*16]
+            self.bytes(&[0x49, 0x8B, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            if !is64 {
+                self.bytes(&[0x89, 0xC0]); // zero-extend 32->64
+            }
+            match opc {
+                0 => {} // FMOV
+                1 => { // FABS: clear sign bit
+                    let mask = if is64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { 0x7FFF_FFFFu64 };
+                    self.mov_rcx_imm64(mask);
+                    self.bytes(&[0x48, 0x21, 0xC8]); // and rax, rcx
+                }
+                2 => { // FNEG: flip sign bit
+                    let bit = if is64 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 };
+                    self.mov_rcx_imm64(bit);
+                    self.bytes(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                }
+                _ => unreachable!(),
+            }
+            self.bytes(&[0x49, 0x89, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            self.bytes(&[0x49, 0xC7, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16 + 8);
+            self.i32(0);
             return Ok(None);
         }
         // Scalar FP data-processing (2 source): FMUL/FDIV/FADD/FSUB
@@ -1868,6 +1961,49 @@ mod tests {
         assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
         assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
         assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_and_lsr_bfm_and_fabs_fneg() {
+        let base = 0xB0000u64;
+        let program: [u32; 5] = [
+            0x0A43_05CE, // and   w14, w14, w3, lsr #1
+            0x3300_0377, // bfxil w23, w27, #0, #1
+            0x1E20_C000, // fabs  s0, s0
+            0x1E21_4021, // fneg  s1, s1
+            0x1E60_C042, // fabs  d2, d2
+        ];
+        let mut mem = GuestMemory::new();
+        mem.map_zero(base, 0x1000).unwrap();
+        for (i, ins) in program.iter().enumerate() {
+            mem.write_u32(base + (i as u64) * 4, *ins).unwrap();
+        }
+        let setup = |c: &mut Cpu| {
+            c.pc = base;
+            c.set_x(14, 0xFFFF_FFFF);
+            c.set_x(3, 0x1234_5678);
+            c.set_x(23, 0xABCD_EF00);
+            c.set_x(27, 0x0000_0001);
+            c.set_v_s_f32(0, -3.5);
+            c.set_v_s_f32(1, 0.0); // check -0.0 sign flip!
+            c.set_v_d_f64(2, -9.25);
+        };
+        let mut ci = Cpu::new();
+        let mut cj = Cpu::new();
+        setup(&mut ci);
+        setup(&mut cj);
+        let mut hooks = NoHooks;
+        for _ in 0..program.len() {
+            step(&mut ci, &mut mem, &mut hooks).unwrap();
+        }
+        let mut jit = JitCache::new();
+        assert_eq!(jit.try_run(&mut cj, &mut mem), program.len() as u64);
+        assert_eq!(cj.pc, ci.pc);
+        assert_eq!(cj.x(14), ci.x(14));
+        assert_eq!(cj.x(23), ci.x(23));
+        for r in 0..=2 {
+            assert_eq!(cj.get_v_q(r), ci.get_v_q(r), "v{r} mismatch");
+        }
     }
 
     #[test]
