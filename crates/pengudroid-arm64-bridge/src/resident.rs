@@ -4193,6 +4193,75 @@ impl Runtime {
                 let r = x * 2.0_f64.powi(exp);
                 cpu.set_v_d(0, r.to_bits());
             }
+            "getuid" => {
+                // Match Android app UID convention (Process.myUid() / AID_APP_START).
+                cpu.set_x(0, 10000);
+            }
+            "mprotect" | "madvise" | "openlog" | "closelog" | "setenv" | "unsetenv"
+            | "chdir" | "munmap" | "unlinkat" | "timezone" => {
+                cpu.set_x(0, 0);
+            }
+            "mmap" => {
+                let len = gpr[1];
+                let aligned = len.max(4096).div_ceil(4096) * 4096;
+                let addr = self.alloc_guest(aligned, 4096).unwrap_or((-1i64) as u64);
+                cpu.set_x(0, addr);
+            }
+            "writev" => {
+                let iov = gpr[1];
+                let iovcnt = (gpr[2] as i32).max(0) as usize;
+                let mut total = 0usize;
+                for i in 0..iovcnt.min(1024) {
+                    let base = self.memory.read_u64(iov + (i as u64) * 16).unwrap_or(0);
+                    let len = self.memory.read_u64(iov + (i as u64) * 16 + 8).unwrap_or(0) as usize;
+                    if base != 0 && len > 0 && len <= (1 << 20) {
+                        let mut buf = vec![0u8; len];
+                        if self.memory.read_bytes(base, &mut buf).is_ok() {
+                            if gpr[0] == 1 || gpr[0] == 2 {
+                                let _ = std::io::Write::write_all(&mut std::io::stderr(), &buf);
+                            }
+                            total += len;
+                        }
+                    }
+                }
+                cpu.set_x(0, total as u64);
+            }
+            "localtime_r" | "gmtime_r" => {
+                let result = gpr[1];
+                if result != 0 {
+                    let _ = self.memory.write_bytes(result, &[0u8; 56]);
+                }
+                cpu.set_x(0, result);
+            }
+            "mktime" => {
+                cpu.set_x(0, 0);
+            }
+            "strftime" | "strftime_l" => {
+                let buf = gpr[0];
+                let max = gpr[1] as usize;
+                if buf != 0 && max > 0 {
+                    let _ = self.memory.write_u8(buf, 0);
+                }
+                cpu.set_x(0, 0);
+            }
+            "statfs" | "statvfs" => {
+                let buf = gpr[1];
+                if buf != 0 {
+                    let _ = self.memory.write_bytes(buf, &[0u8; 120]);
+                }
+                cpu.set_x(0, 0);
+            }
+            "readlink" | "ioctl" | "recvmsg" | "sendmsg" | "sendfile" | "select" => {
+                let _ = self.memory.write_u32(self.errno_addr, 38); // ENOSYS
+                cpu.set_x(0, (-1i64) as u64);
+            }
+            "fdopen" | "fdopendir" => {
+                let _ = self.memory.write_u32(self.errno_addr, 38); // ENOSYS
+                cpu.set_x(0, 0);
+            }
+            "longjmp" => {
+                return Err("guest longjmp not supported".to_string());
+            }
             "ldexpf" | "scalbnf" => {
                 let x = f32::from_bits(vec[0] as u32);
                 let exp = gpr[0] as i32;
