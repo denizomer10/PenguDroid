@@ -1523,7 +1523,13 @@ impl Runtime {
                     self.slice_steps = 0;
                     self.switch_to_next(&mut cpu);
                 } else {
-                    let limit = if self.current_tid == 1 { main_slice_limit() } else { 250_000 };
+                    let limit = if self.current_tid == 1 {
+                        main_slice_limit()
+                    } else if multicore_enabled() {
+                        50_000
+                    } else {
+                        250_000
+                    };
                     if self.slice_steps >= limit {
                         self.slice_steps = 0;
                         self.switch_to_next(&mut cpu);
@@ -1654,7 +1660,13 @@ impl Runtime {
                 let lo = self.last_guest_lo;
                 let hi = self.last_guest_hi;
                 if matches!(step_result, Ok(Step::Continue)) && cpu.pc >= lo && cpu.pc < hi && self.scheduling_active && self.nested_depth == 0 && !self.yield_requested {
-                    let limit = if self.current_tid == 1 { main_slice_limit() } else { 250_000 };
+                    let limit = if self.current_tid == 1 {
+                        main_slice_limit()
+                    } else if multicore_enabled() {
+                        50_000
+                    } else {
+                        250_000
+                    };
                     let budget = limit.saturating_sub(self.slice_steps).min(4096);
                     let mut ran = 0u64;
                     while ran < budget {
