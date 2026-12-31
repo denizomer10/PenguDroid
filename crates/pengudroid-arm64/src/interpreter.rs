@@ -4415,6 +4415,64 @@ fn exec_fp_simd(
     {
         return Some(exec_vector_fp_two_reg_misc(cpu, pc, instr));
     }
+    // AdvSIMD FCVTL/FCVTL2 (f16->f32 / f32->f64) and FCVTN/FCVTN2 (f64->f32).
+    if (instr & 0xBFBF_FC00) == 0x0E21_7800 {
+        let q = bit(instr, 30) != 0;
+        let sz = bit(instr, 22);
+        let rn = bits(instr, 9, 5);
+        let rd = bits(instr, 4, 0);
+        let src = cpu.get_v_q(rn);
+        let mut out = 0u128;
+        if sz == 1 {
+            // f32 -> f64 (2 lanes)
+            let base = if q { 2u32 } else { 0u32 };
+            for lane in 0..2u32 {
+                let s = f32::from_bits(get_lane(src, base + lane, 32) as u32);
+                set_lane(&mut out, lane, 64, (s as f64).to_bits());
+            }
+        } else {
+            // f16 -> f32 (4 lanes)
+            let base = if q { 4u32 } else { 0u32 };
+            for lane in 0..4u32 {
+                let h = get_lane(src, base + lane, 16) as u16;
+                let sign = ((h >> 15) as u32) << 31;
+                let exp = ((h >> 10) & 0x1F) as u32;
+                let frac = (h & 0x3FF) as u32;
+                let f32_bits = if exp == 0 {
+                    if frac == 0 {
+                        sign
+                    } else {
+                        let mut m = frac;
+                        let mut e = -14i32;
+                        while (m & 0x400) == 0 { m <<= 1; e -= 1; }
+                        m &= 0x3FF;
+                        sign | (((e + 127) as u32) << 23) | (m << 13)
+                    }
+                } else if exp == 31 {
+                    sign | 0x7F80_0000 | (frac << 13)
+                } else {
+                    sign | ((exp + 112) << 23) | (frac << 13)
+                };
+                set_lane(&mut out, lane, 32, f32_bits as u64);
+            }
+        }
+        cpu.set_v_q(rd, out);
+        return Some(Ok(Step::Continue));
+    }
+    if (instr & 0xBFBF_FC00) == 0x0E21_6800 && bit(instr, 22) == 1 {
+        let q = bit(instr, 30) != 0;
+        let rn = bits(instr, 9, 5);
+        let rd = bits(instr, 4, 0);
+        let src = cpu.get_v_q(rn);
+        let mut out = if q { cpu.get_v_q(rd) } else { 0u128 };
+        let base = if q { 2u32 } else { 0u32 };
+        for lane in 0..2u32 {
+            let d = f64::from_bits(get_lane(src, lane, 64));
+            set_lane(&mut out, base + lane, 32, (d as f32).to_bits() as u64);
+        }
+        cpu.set_v_q(rd, out);
+        return Some(Ok(Step::Continue));
+    }
     if (instr & 0x9F20_0C00) == 0x0E20_0800 {
         return Some(match exec_vector_two_reg_misc(cpu, pc, instr) {
             Some(r) => r,

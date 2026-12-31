@@ -542,6 +542,95 @@ impl Emitter {
             }
             return Ok(Some(u64::MAX)); // sentinel: rax already set
         }
+        // TBZ / TBNZ (test bit and branch on zero/non-zero)
+        if (instr & 0x7E00_0000) == 0x3600_0000 {
+            let b5 = (instr >> 31) & 1;
+            let is_nz = ((instr >> 24) & 1) != 0;
+            let b40 = (instr >> 19) & 0x1F;
+            let bit = (b5 << 5) | b40;
+            let imm14 = ((instr >> 5) & 0x3FFF) as i64;
+            let disp = ((imm14 << 50) >> 48) as i64;
+            let taken = (pc as i64).wrapping_add(disp) as u64;
+            let fall = pc.wrapping_add(4);
+            let rt = instr & 31;
+            self.load_rax(rt, b5 != 0, false);
+            if bit != 0 {
+                self.bytes(&[0x48, 0xC1, 0xE8, bit as u8]); // shr rax, bit
+            }
+            self.bytes(&[0xA8, 0x01]); // test al, 1
+            self.mov_rax_imm64(taken);
+            self.mov_rcx_imm64(fall);
+            if is_nz {
+                self.bytes(&[0x48, 0x0F, 0x44, 0xC1]); // cmove rax, rcx (if 0, fall)
+            } else {
+                self.bytes(&[0x48, 0x0F, 0x45, 0xC1]); // cmovne rax, rcx (if 1, fall)
+            }
+            return Ok(Some(u64::MAX));
+        }
+        // LDP / STP (FP/SIMD scalar S/D: post-index, signed offset, pre-index)
+        if (instr & 0x3E00_0000) == 0x2C00_0000 {
+            let opc = (instr >> 30) & 3;
+            let mode = (instr >> 23) & 3;
+            if (opc != 0 && opc != 1) || mode == 0 { return Err(()); }
+            let is64 = opc == 1;
+            let is_load = ((instr >> 22) & 1) != 0;
+            let scale = if is64 { 3 } else { 2 };
+            let nbytes = 1u64 << scale;
+            let imm7 = ((instr >> 15) & 0x7F) as i64;
+            let imm = ((imm7 << 57) >> 57) << scale;
+            let rt2 = (instr >> 10) & 31;
+            let rn = (instr >> 5) & 31;
+            let rt = instr & 31;
+            self.load_rax(rn, true, true);
+            if mode == 2 || mode == 3 {
+                if imm != 0 {
+                    self.mov_rcx_imm64(imm as u64);
+                    self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                }
+                if mode == 3 {
+                    self.store_rax(rn, true, true);
+                }
+            }
+            self.bytes(&[0x50, 0x48, 0x83, 0xEC, 0x08]); // push rax; sub rsp, 8
+            if is_load {
+                self.emit_call_mem_read(nbytes);
+                if !is64 { self.bytes(&[0x89, 0xC0]); }
+                self.bytes(&[0x49, 0x89, 0x87]);
+                self.i32(V_OFF + (rt as i32) * 16);
+                self.bytes(&[0x49, 0xC7, 0x87]);
+                self.i32(V_OFF + (rt as i32) * 16 + 8);
+                self.i32(0);
+                self.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp+8]
+                self.mov_rcx_imm64(nbytes);
+                self.bytes(&[0x48, 0x01, 0xC8]);
+                self.emit_call_mem_read(nbytes);
+                if !is64 { self.bytes(&[0x89, 0xC0]); }
+                self.bytes(&[0x49, 0x89, 0x87]);
+                self.i32(V_OFF + (rt2 as i32) * 16);
+                self.bytes(&[0x49, 0xC7, 0x87]);
+                self.i32(V_OFF + (rt2 as i32) * 16 + 8);
+                self.i32(0);
+            } else {
+                self.bytes(&[0x49, 0x8B, 0x8F]);
+                self.i32(V_OFF + (rt as i32) * 16);
+                self.emit_call_mem_write(nbytes);
+                self.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp+8]
+                self.mov_rcx_imm64(nbytes);
+                self.bytes(&[0x48, 0x01, 0xC8]);
+                self.bytes(&[0x49, 0x8B, 0x8F]);
+                self.i32(V_OFF + (rt2 as i32) * 16);
+                self.emit_call_mem_write(nbytes);
+            }
+            self.bytes(&[0x48, 0x83, 0xC4, 0x08, 0x58]); // add rsp, 8; pop rax
+            if mode == 1 {
+                if imm != 0 {
+                    self.mov_rcx_imm64(imm as u64);
+                    self.bytes(&[0x48, 0x01, 0xC8]);
+                }
+                self.store_rax(rn, true, true);
+            }
+            return Ok(None);
+        }
         // LDP / STP (integer 32-bit & 64-bit: post-index, signed offset, pre-index)
         if (instr & 0x3E00_0000) == 0x2800_0000 {
             let opc = (instr >> 30) & 3;
@@ -1610,6 +1699,53 @@ mod tests {
         assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
         assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
         assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_tbz_and_fp_ldp_stp() {
+        let code_base = 0x90000u64;
+        let data_base = 0xA0000u64;
+        let program: [u32; 5] = [
+            0x6D00_07E0, // stp  d0, d1, [sp]
+            0x6D40_0FE2, // ldp  d2, d3, [sp]
+            0x6DC2_23E9, // ldp  d9, d8, [sp, #0x20]
+            0x36F8_0088, // tbz  w8, #31, +16
+            0xD280_0029, // movz x9, #1
+        ];
+        let mut mem_i = GuestMemory::new();
+        let mut mem_j = GuestMemory::new();
+        for m in [&mut mem_i, &mut mem_j] {
+            m.map_zero(code_base, 0x1000).unwrap();
+            m.map_zero(data_base, 0x1000).unwrap();
+            for (i, ins) in program.iter().enumerate() {
+                m.write_u32(code_base + (i as u64) * 4, *ins).unwrap();
+            }
+            m.write_u64(data_base + 0x20, 1.5f64.to_bits()).unwrap();
+            m.write_u64(data_base + 0x28, (-2.25f64).to_bits()).unwrap();
+        }
+        for init_x8 in [0x0000_0000u64, 0x8000_0000u64] {
+            let setup = |c: &mut Cpu| {
+                c.pc = code_base;
+                c.sp = data_base;
+                c.set_v_d_f64(0, 3.125);
+                c.set_v_d_f64(1, -7.5);
+                c.set_x(8, init_x8);
+            };
+            let mut ci = Cpu::new();
+            let mut cj = Cpu::new();
+            setup(&mut ci);
+            setup(&mut cj);
+            let mut hooks = NoHooks;
+            for _ in 0..4 {
+                step(&mut ci, &mut mem_i, &mut hooks).unwrap();
+            }
+            let mut jit = JitCache::new();
+            assert_eq!(jit.try_run(&mut cj, &mut mem_j), 4);
+            assert_eq!(cj.pc, ci.pc, "init_x8={init_x8:#x} pc mismatch");
+            for r in [2, 3, 8, 9] {
+                assert_eq!(cj.get_v_q(r), ci.get_v_q(r), "v{r} mismatch");
+            }
+        }
     }
 
     #[test]

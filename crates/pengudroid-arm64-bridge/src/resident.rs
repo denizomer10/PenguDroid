@@ -63,6 +63,17 @@ fn use_jit() -> bool {
     *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_JIT").is_some())
 }
 
+fn main_slice_limit() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("PENGUDROID_MAIN_SLICE")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v >= 50_000)
+            .unwrap_or(1_000_000)
+    })
+}
+
 #[inline]
 fn trace_jni() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -1494,9 +1505,12 @@ impl Runtime {
                     self.yield_requested = false;
                     self.slice_steps = 0;
                     self.switch_to_next(&mut cpu);
-                } else if self.slice_steps >= 250_000 {
-                    self.slice_steps = 0;
-                    self.switch_to_next(&mut cpu);
+                } else {
+                    let limit = if self.current_tid == 1 { main_slice_limit() } else { 250_000 };
+                    if self.slice_steps >= limit {
+                        self.slice_steps = 0;
+                        self.switch_to_next(&mut cpu);
+                    }
                 }
             }
             if trace_exit && step_index > 0 && step_index % 50_000_000 == 0 {
@@ -1623,7 +1637,8 @@ impl Runtime {
                 let lo = self.last_guest_lo;
                 let hi = self.last_guest_hi;
                 if matches!(step_result, Ok(Step::Continue)) && cpu.pc >= lo && cpu.pc < hi && self.scheduling_active && self.nested_depth == 0 && !self.yield_requested {
-                    let budget = 250_000u64.saturating_sub(self.slice_steps).min(4096);
+                    let limit = if self.current_tid == 1 { main_slice_limit() } else { 250_000 };
+                    let budget = limit.saturating_sub(self.slice_steps).min(4096);
                     let mut ran = 0u64;
                     while ran < budget {
                         if jit_enabled {
@@ -3167,41 +3182,48 @@ impl Runtime {
             return false;
         }
         let cur = self.current_tid;
-        let mut ring: Vec<u64> = Vec::with_capacity(self.guest_threads.len() + 1);
-        ring.push(1);
-        let mut guest_tids: Vec<u64> = self.guest_threads.keys().copied().collect();
-        guest_tids.sort_unstable();
-        ring.extend(guest_tids);
-        let start = ring.iter().position(|&t| t == cur).map(|i| i + 1).unwrap_or(0);
-        let mut candidate: Option<(u64, BlockedState)> = None;
-        let mut earliest_sleep: Option<(u64, std::time::Instant)> = None;
-        for offset in 0..ring.len() {
-            let tid = ring[(start + offset) % ring.len()];
-            if tid == cur { continue; }
-            if tid == 1 {
-                let st = self.main_blocked.clone();
-                if self.blocked_wakeable(1, &st) {
-                    candidate = Some((1, st));
-                    break;
-                }
-                if let BlockedState::SleepUntil(d) = st {
-                    if earliest_sleep.map(|(_, e)| d < e).unwrap_or(true) {
-                        earliest_sleep = Some((1, d));
+        thread_local! {
+            static RING: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::with_capacity(16));
+        }
+        let (candidate, earliest_sleep) = RING.with(|cell| {
+            let mut ring = cell.borrow_mut();
+            ring.clear();
+            ring.push(1);
+            ring.extend(self.guest_threads.keys().copied());
+            ring[1..].sort_unstable();
+            let start = ring.iter().position(|&t| t == cur).map(|i| i + 1).unwrap_or(0);
+            let mut candidate: Option<(u64, BlockedState)> = None;
+            let mut earliest_sleep: Option<(u64, std::time::Instant)> = None;
+            for offset in 0..ring.len() {
+                let tid = ring[(start + offset) % ring.len()];
+                if tid == cur { continue; }
+                if tid == 1 {
+                    let st = self.main_blocked.clone();
+                    if self.blocked_wakeable(1, &st) {
+                        candidate = Some((1, st));
+                        break;
                     }
-                }
-            } else if let Some(t) = self.guest_threads.get(&tid) {
-                if t.done { continue; }
-                if self.blocked_wakeable(tid, &t.blocked) {
-                    candidate = Some((tid, t.blocked.clone()));
-                    break;
-                }
-                if let BlockedState::SleepUntil(d) = t.blocked {
-                    if earliest_sleep.map(|(_, e)| d < e).unwrap_or(true) {
-                        earliest_sleep = Some((tid, d));
+                    if let BlockedState::SleepUntil(d) = st {
+                        if earliest_sleep.map(|(_, e)| d < e).unwrap_or(true) {
+                            earliest_sleep = Some((1, d));
+                        }
+                    }
+                } else if let Some(t) = self.guest_threads.get(&tid) {
+                    if t.done { continue; }
+                    if self.blocked_wakeable(tid, &t.blocked) {
+                        candidate = Some((tid, t.blocked.clone()));
+                        break;
+                    }
+                    if let BlockedState::SleepUntil(d) = t.blocked {
+                        if earliest_sleep.map(|(_, e)| d < e).unwrap_or(true) {
+                            earliest_sleep = Some((tid, d));
+                        }
                     }
                 }
             }
-        }
+            (candidate, earliest_sleep)
+        });
+        let mut candidate = candidate;
         if candidate.is_none() {
             if let Some((tid, deadline)) = earliest_sleep {
                 let cur_sleeping = if cur == 1 {
