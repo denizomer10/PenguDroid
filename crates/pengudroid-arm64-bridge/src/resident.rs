@@ -1381,7 +1381,7 @@ impl Runtime {
                     self.yield_requested = false;
                     self.slice_steps = 0;
                     self.switch_to_next(&mut cpu);
-                } else if self.slice_steps >= if self.current_tid == 1 { 400_000 } else { 100_000 } {
+                } else if self.slice_steps >= 250_000 {
                     self.slice_steps = 0;
                     self.switch_to_next(&mut cpu);
                 }

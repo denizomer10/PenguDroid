@@ -2906,8 +2906,22 @@ pub fn try_invoke_builtin(
                 Ok(BuiltinResult::Handled(Value::Int(1)))
             }
         }
-        ("Landroid/content/SharedPreferences;", "getString") => {
+        ("Landroid/content/SharedPreferences;", "getString" | "getStringSet") => {
             Ok(BuiltinResult::Handled(args.get(2).cloned().unwrap_or(Value::Ref(None))))
+        }
+        ("Landroid/content/res/Configuration;", "getLocales") => {
+            let ll = heap.new_instance("Landroid/os/LocaleList;");
+            Ok(BuiltinResult::Handled(Value::Ref(Some(ll))))
+        }
+        ("Landroid/os/LocaleList;", "get") => {
+            let loc = heap.new_instance("Ljava/util/Locale;");
+            let lang = heap.new_string("en".to_string());
+            let country = heap.new_string("US".to_string());
+            if let Some(HeapObject::Instance { fields, .. }) = heap.get_mut(loc) {
+                fields.insert("language".into(), Value::Ref(Some(lang)));
+                fields.insert("country".into(), Value::Ref(Some(country)));
+            }
+            Ok(BuiltinResult::Handled(Value::Ref(Some(loc))))
         }
         ("Landroid/content/SharedPreferences;", "getInt" | "getBoolean") => {
             Ok(BuiltinResult::Handled(args.get(2).cloned().unwrap_or(Value::Int(0))))
