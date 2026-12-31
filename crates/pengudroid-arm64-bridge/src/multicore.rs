@@ -11,6 +11,353 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use pengudroid_arm64::{Cpu, GuestMemory, Hooks, InstCache, JitCache, Step};
+
+/// Immutable configuration passed to a spawned OS worker thread.
+pub struct WorkerConfig {
+    pub tid: u64,
+    pub handle: u64,
+    pub entry: u64,
+    pub arg: u64,
+    pub sp: u64,
+    pub tls: u64,
+    pub sentinel: u64,
+    pub stub_base: u64,
+    pub memory: GuestMemory,
+    pub sync: Arc<SharedSync>,
+    pub alloc: Arc<SharedAlloc>,
+    pub import_names: Arc<Vec<String>>,
+    pub guest_ranges: Arc<Vec<(u64, u64)>>,
+}
+
+struct WorkerNoHooks;
+impl Hooks for WorkerNoHooks {}
+
+fn worker_read_cstr(mem: &GuestMemory, addr: u64, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..max {
+        match mem.read_u8(addr.wrapping_add(i as u64)) {
+            Ok(0) | Err(_) => break,
+            Ok(b) => out.push(b),
+        }
+    }
+    out
+}
+
+fn worker_dispatch_import(
+    name: &str,
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    tid: u64,
+    handle: u64,
+    sentinel: u64,
+    sync: &Arc<SharedSync>,
+    alloc: &Arc<SharedAlloc>,
+    warned: &mut std::collections::HashSet<String>,
+) {
+    let x0 = cpu.x(0);
+    let x1 = cpu.x(1);
+    let x2 = cpu.x(2);
+    match name {
+        "pthread_mutex_lock" => {
+            sync.mutex_lock(x0, tid);
+            cpu.set_x(0, 0);
+        }
+        "pthread_mutex_trylock" => {
+            let rc = sync.mutex_trylock(x0, tid);
+            cpu.set_x(0, rc);
+        }
+        "pthread_mutex_unlock" => {
+            sync.mutex_unlock(x0, tid);
+            cpu.set_x(0, 0);
+        }
+        "pthread_cond_wait" | "pthread_cond_timedwait" => {
+            let timeout = if name == "pthread_cond_timedwait" && x2 != 0 {
+                let sec = mem.read_u64(x2).unwrap_or(0) as i64;
+                let nsec = mem.read_u64(x2 + 8).unwrap_or(0) as i64;
+                let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now); }
+                let rem_ns = (sec - now.tv_sec) * 1_000_000_000 + (nsec - now.tv_nsec);
+                Some(Duration::from_nanos(rem_ns.max(0) as u64).min(Duration::from_millis(50)))
+            } else {
+                Some(Duration::from_millis(50))
+            };
+            let rc = sync.cond_wait(x0, x1, tid, timeout);
+            cpu.set_x(0, rc);
+        }
+        "pthread_cond_signal" => {
+            sync.cond_signal(x0);
+            cpu.set_x(0, 0);
+        }
+        "pthread_cond_broadcast" => {
+            sync.cond_broadcast(x0, 16);
+            cpu.set_x(0, 0);
+        }
+        "clock_gettime" => {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let rc = unsafe { libc::clock_gettime(x0 as i32, &mut ts) };
+            if rc == 0 && x1 != 0 {
+                let _ = mem.write_u64(x1, ts.tv_sec as u64);
+                let _ = mem.write_u64(x1 + 8, ts.tv_nsec as u64);
+            }
+            cpu.set_x(0, rc as i64 as u64);
+        }
+        "usleep" => {
+            let us = x0.min(50_000);
+            std::thread::sleep(Duration::from_micros(us));
+            cpu.set_x(0, 0);
+        }
+        "nanosleep" => {
+            if x0 != 0 {
+                let sec = mem.read_u64(x0).unwrap_or(0);
+                let nsec = mem.read_u64(x0 + 8).unwrap_or(0);
+                let dur = Duration::new(sec, nsec as u32).min(Duration::from_millis(50));
+                std::thread::sleep(dur);
+            }
+            cpu.set_x(0, 0);
+        }
+        "sched_yield" | "pthread_yield" => {
+            std::thread::yield_now();
+            cpu.set_x(0, 0);
+        }
+        "malloc" => {
+            let sz = x0.max(1);
+            if let Some(addr) = alloc.alloc(sz, 16) {
+                let _ = mem.allocate_range(addr, sz);
+                cpu.set_x(0, addr);
+            } else {
+                cpu.set_x(0, 0);
+            }
+        }
+        "calloc" => {
+            let sz = x0.saturating_mul(x1).max(1);
+            if let Some(addr) = alloc.alloc(sz, 16) {
+                let _ = mem.map_zero(addr, sz);
+                cpu.set_x(0, addr);
+            } else {
+                cpu.set_x(0, 0);
+            }
+        }
+        "free" | "pthread_mutex_init" | "pthread_mutex_destroy"
+        | "pthread_cond_init" | "pthread_cond_destroy" | "pthread_condattr_init"
+        | "pthread_condattr_destroy" | "pthread_setname_np" | "prctl"
+        | "setpriority" | "sched_setscheduler" | "pthread_detach" => {
+            cpu.set_x(0, 0);
+        }
+        "pthread_self" => {
+            cpu.set_x(0, handle);
+        }
+        "pthread_equal" => {
+            cpu.set_x(0, if x0 == x1 { 1 } else { 0 });
+        }
+        "gettid" => {
+            cpu.set_x(0, tid);
+        }
+        "sem_init" => {
+            if x0 != 0 {
+                let _ = mem.write_u32(x0, x2 as u32);
+            }
+            cpu.set_x(0, 0);
+        }
+        "sem_destroy" => {
+            cpu.set_x(0, 0);
+        }
+        "sem_post" => {
+            if x0 != 0 {
+                let v = mem.read_u32(x0).unwrap_or(0);
+                let _ = mem.write_u32(x0, v.saturating_add(1));
+                sync.futex_wake(x0, 1);
+            }
+            cpu.set_x(0, 0);
+        }
+        "sem_wait" => {
+            if x0 != 0 {
+                loop {
+                    let v = mem.read_u32(x0).unwrap_or(0);
+                    if v > 0 {
+                        let _ = mem.write_u32(x0, v - 1);
+                        break;
+                    }
+                    let _ = sync.futex_wait(x0, Some(Duration::from_millis(20)));
+                }
+            }
+            cpu.set_x(0, 0);
+        }
+        "pthread_exit" => {
+            cpu.set_x(30, sentinel);
+            cpu.pc = sentinel;
+            return;
+        }
+        "memcmp" => {
+            let n = x2 as usize;
+            let mut cmp = 0i64;
+            for i in 0..n {
+                let a = mem.read_u8(x0 + i as u64).unwrap_or(0);
+                let b = mem.read_u8(x1 + i as u64).unwrap_or(0);
+                if a != b {
+                    cmp = (a as i64) - (b as i64);
+                    break;
+                }
+            }
+            cpu.set_x(0, cmp as u64);
+        }
+        "memcpy" | "memmove" => {
+            let n = x2 as usize;
+            if n > 0 && x0 != x1 {
+                if let Ok(buf) = mem.read_slice(x1, n) {
+                    let _ = mem.write_bytes(x0, &buf);
+                }
+            }
+            cpu.set_x(0, x0);
+        }
+        "memset" => {
+            let n = x2 as usize;
+            let byte = x1 as u8;
+            if n > 0 {
+                let buf = vec![byte; n];
+                let _ = mem.write_bytes(x0, &buf);
+            }
+            cpu.set_x(0, x0);
+        }
+        "strlen" => {
+            let mut len = 0u64;
+            while len < (1 << 20) {
+                match mem.read_u8(x0 + len) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => len += 1,
+                }
+            }
+            cpu.set_x(0, len);
+        }
+        "strcmp" => {
+            let a = worker_read_cstr(mem, x0, 1 << 16);
+            let b = worker_read_cstr(mem, x1, 1 << 16);
+            let ord = a.cmp(&b);
+            cpu.set_x(0, match ord {
+                std::cmp::Ordering::Less => (-1i64) as u64,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            });
+        }
+        "strncmp" => {
+            let n = x2 as usize;
+            let a = worker_read_cstr(mem, x0, n);
+            let b = worker_read_cstr(mem, x1, n);
+            let ord = a.cmp(&b);
+            cpu.set_x(0, match ord {
+                std::cmp::Ordering::Less => (-1i64) as u64,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            });
+        }
+        other => {
+            if warned.insert(other.to_string()) {
+                eprintln!("[mc-worker] tid={tid} unhandled import {other}");
+            }
+            cpu.set_x(0, 0);
+        }
+    }
+}
+
+/// Spawn a real host OS thread executing guest ARM64 code on its own CPU core
+/// using a private `Cpu`, `JitCache`, `InstCache`, and `GuestMemory::share()`.
+pub fn spawn_worker(cfg: WorkerConfig) -> std::thread::JoinHandle<()> {
+    let tid = cfg.tid;
+    cfg.sync.register_thread(tid, cfg.handle);
+    std::thread::Builder::new()
+        .name(format!("pd-arm64-{tid}"))
+        .spawn(move || {
+            let WorkerConfig {
+                tid,
+                handle,
+                entry,
+                arg,
+                sp,
+                tls,
+                sentinel,
+                stub_base,
+                mut memory,
+                sync,
+                alloc,
+                import_names,
+                guest_ranges,
+            } = cfg;
+            let mut cpu = Cpu::new();
+            cpu.pc = entry;
+            cpu.set_x(0, arg);
+            cpu.set_sp(sp);
+            cpu.set_x(30, sentinel);
+            cpu.tpidr_el0 = tls;
+            let mut jit = JitCache::new();
+            let mut ic = InstCache::new();
+            let mut hooks = WorkerNoHooks;
+            let mut warned = std::collections::HashSet::new();
+            let stub_end = stub_base + (import_names.len() as u64) * 16;
+            let (mut lo, mut hi) = (0u64, 0u64);
+            let mut total_insns: u64 = 0;
+            let show_stats = std::env::var_os("PENGUDROID_ARM64_JIT_STATS").is_some();
+            let mut next_report: u64 = 200_000_000;
+            loop {
+                let pc = cpu.pc;
+                if pc == sentinel {
+                    break;
+                }
+                if pc >= stub_base && pc < stub_end && (pc - stub_base) % 16 == 0 {
+                    let idx = ((pc - stub_base) / 16) as usize;
+                    if let Some(name) = import_names.get(idx) {
+                        worker_dispatch_import(name, &mut cpu, &mut memory, tid, handle, sentinel, &sync, &alloc, &mut warned);
+                    }
+                    if cpu.pc != sentinel {
+                        cpu.pc = cpu.x(30);
+                    }
+                    continue;
+                }
+                // FMOD/FMODStudio background threads call JavaVM::AttachCurrentThread / DetachCurrentThread
+                // at startup/shutdown via a host vtable pointer. Return JNI_OK (0) with a valid thread-local
+                // env slot so pure-audio workers never exit prematurely.
+                if pc >= 0x4000_0000_0000 && pc < 0x8000_0000_0000 {
+                    cpu.set_x(0, 0);
+                    cpu.pc = cpu.x(30);
+                    continue;
+                }
+                if pc < lo || pc >= hi {
+                    if let Some(&(a, b)) = guest_ranges.iter().find(|&&(a, b)| pc >= a && pc < b) {
+                        lo = a;
+                        hi = b;
+                    } else {
+                        eprintln!("[mc-worker] tid={tid} jumped outside guest code: pc=0x{pc:x} lr=0x{:x}", cpu.x(30));
+                        break;
+                    }
+                }
+                let (n, missed) = jit.try_run_burst(&mut cpu, &mut memory, lo, hi, 4096);
+                total_insns += n;
+                if missed {
+                    match ic.step_cached(&mut cpu, &mut memory, &mut hooks) {
+                        Ok(Step::Continue) => total_insns += 1,
+                        Ok(Step::Return) => {
+                            cpu.pc = cpu.x(30);
+                            total_insns += 1;
+                        }
+                        Ok(Step::Syscall { .. }) => {
+                            cpu.set_x(0, 0);
+                            total_insns += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[mc-worker] tid={tid} fault: {e}");
+                            break;
+                        }
+                    }
+                }
+                if show_stats && total_insns >= next_report {
+                    next_report += 200_000_000;
+                    eprintln!("[mc-worker] tid={tid} insns={total_insns} exec={} compiled={}", jit.executed_blocks, jit.compiled_blocks);
+                }
+            }
+            sync.finish_thread(tid, cpu.x(0));
+        })
+        .expect("spawn multicore ARM64 worker thread")
+}
+
 /// Cross-thread POSIX synchronization backing tables with real host condvars.
 pub struct SharedSync {
     mutexes: Mutex<HashMap<u64, (u64, u32)>>,

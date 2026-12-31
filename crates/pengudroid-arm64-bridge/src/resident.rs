@@ -67,6 +67,11 @@ fn use_jit() -> bool {
     })
 }
 
+fn multicore_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_MULTICORE").is_some())
+}
+
 fn main_slice_limit() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
@@ -281,6 +286,8 @@ pub struct Runtime {
     cond_table: HashMap<u64, u64>,
     string_chars_map: HashMap<u64, u64>,
     futex_table: HashMap<u64, u64>,
+    shared_sync: std::sync::Arc<crate::multicore::SharedSync>,
+    shared_alloc: std::sync::Arc<crate::multicore::SharedAlloc>,
 }
 
 #[derive(Clone, Debug)]
@@ -569,6 +576,8 @@ impl Runtime {
             cond_table: HashMap::new(),
             string_chars_map: HashMap::new(),
             futex_table: HashMap::new(),
+            shared_sync: std::sync::Arc::new(crate::multicore::SharedSync::new()),
+            shared_alloc: crate::multicore::SharedAlloc::new(0x2_0000_0000, 0x1000_0000),
         }
     }
 
@@ -1708,15 +1717,23 @@ impl Runtime {
                             FastImport::MutexLock => {
                                 let m = cpu.x(0);
                                 let cur = self.current_tid;
-                                match self.mutex_table.get(&m).copied() {
-                                    None => { self.mutex_table.insert(m, (cur, 1)); }
-                                    Some((owner, count)) if owner == cur => { self.mutex_table.insert(m, (owner, count + 1)); }
-                                    Some(_) => { self.set_blocked_current(BlockedState::Mutex(m)); }
+                                if multicore_enabled() {
+                                    self.shared_sync.mutex_lock(m, cur);
+                                } else {
+                                    match self.mutex_table.get(&m).copied() {
+                                        None => { self.mutex_table.insert(m, (cur, 1)); }
+                                        Some((owner, count)) if owner == cur => { self.mutex_table.insert(m, (owner, count + 1)); }
+                                        Some(_) => { self.set_blocked_current(BlockedState::Mutex(m)); }
+                                    }
                                 }
                                 cpu.set_x(0, 0);
                             }
                             FastImport::MutexUnlock => {
-                                self.guest_mutex_unlock_current(cpu.x(0));
+                                if multicore_enabled() {
+                                    self.shared_sync.mutex_unlock(cpu.x(0), self.current_tid);
+                                } else {
+                                    self.guest_mutex_unlock_current(cpu.x(0));
+                                }
                                 cpu.set_x(0, 0);
                             }
                             FastImport::ClockGettime => {
@@ -3350,6 +3367,37 @@ impl Runtime {
                 ((stack_base + stack_size) & !0xF, tls)
             }
         };
+        if multicore_enabled() && (0x1_2000_0000..0x1_6000_0000).contains(&entry) {
+            let mut ranges = Vec::new();
+            for m in &self.modules {
+                if m.unloaded { continue; }
+                for seg in &m.loaded.segments {
+                    let hi = seg.vaddr.saturating_add(seg.memsz);
+                    if hi > seg.vaddr {
+                        ranges.push((seg.vaddr, hi));
+                    }
+                }
+            }
+            ranges.sort_unstable();
+            let cfg = crate::multicore::WorkerConfig {
+                tid,
+                handle,
+                entry,
+                arg,
+                sp,
+                tls,
+                sentinel: SENTINEL,
+                stub_base: STUB_BASE,
+                memory: self.memory.share(),
+                sync: std::sync::Arc::clone(&self.shared_sync),
+                alloc: std::sync::Arc::clone(&self.shared_alloc),
+                import_names: std::sync::Arc::new(self.import_names.clone()),
+                guest_ranges: std::sync::Arc::new(ranges),
+            };
+            eprintln!("[mc-worker] spawning real OS thread tid={tid} entry=0x{entry:x}");
+            let _ = crate::multicore::spawn_worker(cfg);
+            return Ok((tid, handle));
+        }
         let mut c = Cpu::new();
         c.pc = entry;
         c.set_x(0, arg);
@@ -3680,38 +3728,51 @@ impl Runtime {
             "pthread_mutex_lock" => {
                 let m = gpr[0];
                 let cur = self.current_tid;
-                match self.mutex_table.get(&m).copied() {
-                    None => {
-                        self.mutex_table.insert(m, (cur, 1));
-                        cpu.set_x(0, 0);
-                    }
-                    Some((owner, count)) if owner == cur => {
-                        self.mutex_table.insert(m, (owner, count + 1));
-                        cpu.set_x(0, 0);
-                    }
-                    Some(_) => {
-                        self.set_blocked_current(BlockedState::Mutex(m));
-                        cpu.set_x(0, 0);
+                if multicore_enabled() {
+                    self.shared_sync.mutex_lock(m, cur);
+                    cpu.set_x(0, 0);
+                } else {
+                    match self.mutex_table.get(&m).copied() {
+                        None => {
+                            self.mutex_table.insert(m, (cur, 1));
+                            cpu.set_x(0, 0);
+                        }
+                        Some((owner, count)) if owner == cur => {
+                            self.mutex_table.insert(m, (owner, count + 1));
+                            cpu.set_x(0, 0);
+                        }
+                        Some(_) => {
+                            self.set_blocked_current(BlockedState::Mutex(m));
+                            cpu.set_x(0, 0);
+                        }
                     }
                 }
             }
             "pthread_mutex_trylock" => {
                 let m = gpr[0];
                 let cur = self.current_tid;
-                match self.mutex_table.get(&m).copied() {
-                    None => {
-                        self.mutex_table.insert(m, (cur, 1));
-                        cpu.set_x(0, 0);
+                if multicore_enabled() {
+                    cpu.set_x(0, self.shared_sync.mutex_trylock(m, cur));
+                } else {
+                    match self.mutex_table.get(&m).copied() {
+                        None => {
+                            self.mutex_table.insert(m, (cur, 1));
+                            cpu.set_x(0, 0);
+                        }
+                        Some((owner, count)) if owner == cur => {
+                            self.mutex_table.insert(m, (owner, count + 1));
+                            cpu.set_x(0, 0);
+                        }
+                        Some(_) => cpu.set_x(0, 16),
                     }
-                    Some((owner, count)) if owner == cur => {
-                        self.mutex_table.insert(m, (owner, count + 1));
-                        cpu.set_x(0, 0);
-                    }
-                    Some(_) => cpu.set_x(0, 16),
                 }
             }
             "pthread_mutex_unlock" => {
-                self.guest_mutex_unlock_current(gpr[0]);
+                if multicore_enabled() {
+                    self.shared_sync.mutex_unlock(gpr[0], self.current_tid);
+                } else {
+                    self.guest_mutex_unlock_current(gpr[0]);
+                }
                 cpu.set_x(0, 0);
             }
             "sched_yield" | "pthread_yield" => {
@@ -3739,10 +3800,25 @@ impl Runtime {
                 let ptr = arg(0, cpu);
                 let v = self.memory.read_u32(ptr).unwrap_or(0).wrapping_add(1);
                 let _ = self.memory.write_u32(ptr, v);
+                if multicore_enabled() {
+                    self.shared_sync.futex_wake(ptr, 1);
+                }
                 cpu.set_x(0, 0);
             }
             "sem_wait" => {
                 let ptr = arg(0, cpu);
+                if multicore_enabled() {
+                    loop {
+                        let v = self.memory.read_u32(ptr).unwrap_or(0);
+                        if v > 0 {
+                            let _ = self.memory.write_u32(ptr, v - 1);
+                            cpu.set_x(0, 0);
+                            break;
+                        }
+                        let _ = self.shared_sync.futex_wait(ptr, Some(std::time::Duration::from_millis(20)));
+                    }
+                    return Ok(());
+                }
                 let v = self.memory.read_u32(ptr).unwrap_or(0);
                 if v > 0 {
                     let _ = self.memory.write_u32(ptr, v - 1);
@@ -4776,6 +4852,15 @@ impl Runtime {
             "pthread_join" => {
                 let handle = gpr[0];
                 let retval_ptr = gpr[1];
+                if multicore_enabled() {
+                    if let Some(rv) = self.shared_sync.join_thread(handle) {
+                        if retval_ptr != 0 {
+                            let _ = self.memory.write_u64(retval_ptr, rv);
+                        }
+                        cpu.set_x(0, 0);
+                        return Ok(());
+                    }
+                }
                 let found = self.guest_threads.iter().find(|(_, t)| t.handle == handle).map(|(tid, t)| (*tid, t.done, t.retval));
                 match found {
                     None => {
@@ -6628,6 +6713,11 @@ impl Runtime {
             "pthread_cond_wait" | "pthread_cond_timedwait" => {
                 let cond = gpr[0];
                 let mux = gpr[1];
+                if multicore_enabled() {
+                    let rc = self.shared_sync.cond_wait(cond, mux, self.current_tid, Some(std::time::Duration::from_millis(50)));
+                    cpu.set_x(0, rc);
+                    return Ok(());
+                }
                 if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
                     let mut chain: Vec<String> = Vec::new();
                     for i in 0..24u64 {
@@ -6646,6 +6736,11 @@ impl Runtime {
             }
             "pthread_cond_signal" => {
                 let cond = gpr[0];
+                if multicore_enabled() {
+                    self.shared_sync.cond_signal(cond);
+                    cpu.set_x(0, 0);
+                    return Ok(());
+                }
                 let mut waiters = 0u64;
                 for t in self.guest_threads.values() {
                     if matches!(t.blocked, BlockedState::Cond(c, _) if c == cond) { waiters += 1; }
@@ -6662,6 +6757,11 @@ impl Runtime {
             }
             "pthread_cond_broadcast" => {
                 let cond = gpr[0];
+                if multicore_enabled() {
+                    self.shared_sync.cond_broadcast(cond, 16);
+                    cpu.set_x(0, 0);
+                    return Ok(());
+                }
                 let mut waiters = 0u64;
                 for t in self.guest_threads.values() {
                     if matches!(t.blocked, BlockedState::Cond(c, _) if c == cond) { waiters += 1; }
