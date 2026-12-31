@@ -5346,6 +5346,78 @@ impl Runtime {
             "AConfiguration_getScreenHeightDp" => cpu.set_x(0, 720),
             "AConfiguration_getSmallestScreenWidthDp" => cpu.set_x(0, 720),
             "AConfiguration_getScreenSize" => cpu.set_x(0, 3), // ACONFIGURATION_SCREENSIZE_LARGE
+            "AConfiguration_isBetterThan" | "AConfiguration_match"
+            | "AConfiguration_setCountry" | "AConfiguration_setDensity"
+            | "AConfiguration_setGrammaticalGender" | "AConfiguration_setKeyboard"
+            | "AConfiguration_setKeysHidden" | "AConfiguration_setLanguage"
+            | "AConfiguration_setLayoutDirection" | "AConfiguration_setMcc"
+            | "AConfiguration_setMnc" | "AConfiguration_setNavHidden"
+            | "AConfiguration_setNavigation" | "AConfiguration_setOrientation"
+            | "AConfiguration_setScreenHeightDp" | "AConfiguration_setScreenLong"
+            | "AConfiguration_setScreenSize" | "AConfiguration_setScreenWidthDp"
+            | "AConfiguration_setSdkVersion" | "AConfiguration_setSmallestScreenWidthDp"
+            | "AConfiguration_setTouchscreen" | "AConfiguration_setUiModeNight"
+            | "AConfiguration_setUiModeType" => {
+                cpu.set_x(0, 0);
+            }
+            "AChoreographer_getInstance" => {
+                cpu.set_x(0, 0x0C10_0000);
+            }
+            "AChoreographer_postFrameCallback" | "AChoreographer_postFrameCallback64"
+            | "AChoreographer_postFrameCallbackDelayed" | "AChoreographer_postFrameCallbackDelayed64"
+            | "AChoreographer_postVsyncCallback" | "AChoreographer_registerRefreshRateCallback"
+            | "AChoreographer_unregisterRefreshRateCallback" => {
+                cpu.set_x(0, 0);
+            }
+            "AKeyEvent_fromJava" | "AKeyEvent_getAction" | "AKeyEvent_getDownTime"
+            | "AKeyEvent_getEventTime" | "AKeyEvent_getFlags" | "AKeyEvent_getKeyCode"
+            | "AKeyEvent_getMetaState" | "AKeyEvent_getRepeatCount" | "AKeyEvent_getScanCode"
+            | "AInputEvent_getDeviceId" | "AInputEvent_getSource" | "AInputEvent_getType"
+            | "AInputEvent_release" | "AInputEvent_toJava"
+            | "AInputQueue_attachLooper" | "AInputQueue_detachLooper"
+            | "AInputQueue_finishEvent" | "AInputQueue_fromJava"
+            | "AInputQueue_preDispatchEvent" => {
+                cpu.set_x(0, 0);
+            }
+            "AInputQueue_getEvent" | "AInputQueue_hasEvents" => {
+                cpu.set_x(0, (-1i64) as u64);
+            }
+            "AMotionEvent_fromJava" | "AMotionEvent_getAction" | "AMotionEvent_getActionButton"
+            | "AMotionEvent_getButtonState" | "AMotionEvent_getClassification"
+            | "AMotionEvent_getDownTime" | "AMotionEvent_getEdgeFlags"
+            | "AMotionEvent_getEventTime" | "AMotionEvent_getFlags"
+            | "AMotionEvent_getHistoricalEventTime" | "AMotionEvent_getHistorySize"
+            | "AMotionEvent_getMetaState" | "AMotionEvent_getPointerCount"
+            | "AMotionEvent_getPointerId" | "AMotionEvent_getToolType" => {
+                cpu.set_x(0, 0);
+            }
+            "AMotionEvent_getAxisValue" | "AMotionEvent_getHistoricalAxisValue"
+            | "AMotionEvent_getHistoricalOrientation" | "AMotionEvent_getHistoricalPressure"
+            | "AMotionEvent_getHistoricalRawX" | "AMotionEvent_getHistoricalRawY"
+            | "AMotionEvent_getHistoricalSize" | "AMotionEvent_getHistoricalToolMajor"
+            | "AMotionEvent_getHistoricalToolMinor" | "AMotionEvent_getHistoricalTouchMajor"
+            | "AMotionEvent_getHistoricalTouchMinor" | "AMotionEvent_getHistoricalX"
+            | "AMotionEvent_getHistoricalY" | "AMotionEvent_getOrientation"
+            | "AMotionEvent_getPressure" | "AMotionEvent_getRawX" | "AMotionEvent_getRawY"
+            | "AMotionEvent_getSize" | "AMotionEvent_getToolMajor" | "AMotionEvent_getToolMinor"
+            | "AMotionEvent_getTouchMajor" | "AMotionEvent_getTouchMinor"
+            | "AMotionEvent_getX" | "AMotionEvent_getXOffset" | "AMotionEvent_getXPrecision"
+            | "AMotionEvent_getY" | "AMotionEvent_getYOffset" | "AMotionEvent_getYPrecision" => {
+                cpu.set_v_s(0, 0);
+            }
+            "AHardwareBuffer_acquire" | "AHardwareBuffer_release"
+            | "AHardwareBuffer_describe" | "AHardwareBuffer_fromHardwareBuffer"
+            | "AHardwareBuffer_getId" | "AHardwareBuffer_getNativeHandle"
+            | "AHardwareBuffer_isSupported" | "AHardwareBuffer_toHardwareBuffer"
+            | "AHardwareBuffer_unlock" => {
+                cpu.set_x(0, 0);
+            }
+            "AHardwareBuffer_allocate" | "AHardwareBuffer_lock"
+            | "AHardwareBuffer_lockAndGetInfo" | "AHardwareBuffer_lockPlanes"
+            | "AHardwareBuffer_recvHandleFromUnixSocket"
+            | "AHardwareBuffer_sendHandleToUnixSocket" => {
+                cpu.set_x(0, (-1i64) as u64);
+            }
             "__android_log_buf_print" => {
                 let tag = self.read_guest_cstr(gpr[2], 256);
                 let fmt = self.read_guest_cstr(gpr[3], 4096);
