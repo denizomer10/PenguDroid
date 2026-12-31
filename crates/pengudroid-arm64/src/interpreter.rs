@@ -4318,6 +4318,41 @@ fn exec_fp_simd(
     if (instr & 0xFFE0_FC00) == 0x5E00_0400 {
         return Some(exec_scalar_dup_element(cpu, instr));
     }
+    // Scalar AdvSIMD pairwise FP (FADDP, FMAXNMP, FMINNMP, FMAXP, FMINP).
+    if (instr & 0xFF3F_CC00) == 0x7E30_C800 {
+        let sz = (instr >> 22) & 1;
+        let op = (instr >> 23) & 1; // 0 = max/add, 1 = min
+        let opcode = (instr >> 12) & 0xF; // 0xC = maxnmp/minnmp, 0xD = addp, 0xF = maxp/minp
+        let rn = (instr >> 5) & 0x1F;
+        let rd = instr & 0x1F;
+        let q = cpu.get_v_q(rn);
+        if sz == 0 {
+            let a = f32::from_bits(q as u32);
+            let b = f32::from_bits((q >> 32) as u32);
+            let res = match (op, opcode) {
+                (0, 0xD) => a + b,
+                (0, 0xC) => if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) },
+                (1, 0xC) => if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) },
+                (0, 0xF) => a.max(b),
+                (1, 0xF) => a.min(b),
+                _ => return Some(Err(Fault::unsupported(pc, instr, "unsupported scalar pairwise FP op"))),
+            };
+            cpu.set_v_s(rd, res.to_bits());
+        } else {
+            let a = f64::from_bits(q as u64);
+            let b = f64::from_bits((q >> 64) as u64);
+            let res = match (op, opcode) {
+                (0, 0xD) => a + b,
+                (0, 0xC) => if a.is_nan() { b } else if b.is_nan() { a } else { a.max(b) },
+                (1, 0xC) => if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) },
+                (0, 0xF) => a.max(b),
+                (1, 0xF) => a.min(b),
+                _ => return Some(Err(Fault::unsupported(pc, instr, "unsupported scalar pairwise FP op"))),
+            };
+            cpu.set_v_d(rd, res.to_bits());
+        }
+        return Some(Ok(Step::Continue));
+    }
     // UMOV/SMOV: vector element to general register (bit29 = signed,
     // bit30 = Q, set only for 64-bit D elements).
     if (instr & 0x9FE0_FC00) == 0x0E00_3C00 {
