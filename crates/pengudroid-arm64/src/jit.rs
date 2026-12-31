@@ -996,12 +996,14 @@ struct JitEntry {
     insns: u64,
 }
 
-/// FEX-style direct-mapped L1 cache of compiled x86_64 basic blocks.
+/// FEX-style direct-mapped L1 cache backed by an L2 HashMap of compiled x86_64 basic blocks.
 pub struct JitCache {
     #[cfg(all(unix, target_arch = "x86_64"))]
     code: Option<CodeBuf>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     l1: Box<[JitEntry; L1_SIZE]>,
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    l2: std::collections::HashMap<u64, (Option<BlockFn>, u64)>,
     pub compiled_blocks: u64,
     pub executed_blocks: u64,
 }
@@ -1020,6 +1022,8 @@ impl JitCache {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
+            #[cfg(all(unix, target_arch = "x86_64"))]
+            l2: std::collections::HashMap::with_capacity(16384),
             compiled_blocks: 0,
             executed_blocks: 0,
         }
@@ -1027,10 +1031,13 @@ impl JitCache {
 
     pub fn invalidate(&mut self) {
         #[cfg(all(unix, target_arch = "x86_64"))]
-        for e in self.l1.iter_mut() {
-            e.pc = u64::MAX;
-            e.func = None;
-            e.insns = 0;
+        {
+            for e in self.l1.iter_mut() {
+                e.pc = u64::MAX;
+                e.func = None;
+                e.insns = 0;
+            }
+            self.l2.clear();
         }
     }
 
@@ -1042,15 +1049,19 @@ impl JitCache {
         if start_pc & 3 != 0 {
             return 0;
         }
-        let slot = ((start_pc >> 2) as usize) & L1_MASK;
+        let slot = ((start_pc >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & L1_MASK;
         let (func, insns) = if self.l1[slot].pc == start_pc {
             (self.l1[slot].func, self.l1[slot].insns)
+        } else if let Some(&(f, n)) = self.l2.get(&start_pc) {
+            self.l1[slot] = JitEntry { pc: start_pc, func: f, insns: n };
+            (f, n)
         } else {
             let compiled = self.compile(start_pc, memory);
             let (f, n) = match compiled {
                 Some((f, n)) => (Some(f), n),
                 None => (None, 0),
             };
+            self.l2.insert(start_pc, (f, n));
             self.l1[slot] = JitEntry { pc: start_pc, func: f, insns: n };
             (f, n)
         };
@@ -1116,6 +1127,7 @@ impl JitCache {
                     e.func = None;
                     e.insns = 0;
                 }
+                self.l2.clear();
                 f
             }
         };
