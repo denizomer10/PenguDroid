@@ -4037,7 +4037,128 @@ impl Runtime {
             "pthread_attr_init" | "pthread_attr_destroy"
             | "pthread_attr_setdetachstate" | "pthread_attr_setstacksize"
             | "pthread_attr_setschedpolicy" | "pthread_attr_setschedparam"
-            | "pthread_cond_init" | "setpriority" | "freelocale" => {
+            | "pthread_cond_init" | "pthread_condattr_init"
+            | "pthread_getattr_np" | "pthread_setname_np" | "pthread_setschedparam"
+            | "pthread_rwlock_tryrdlock" | "pthread_rwlock_trywrlock"
+            | "setpriority" | "freelocale"
+            | "__register_atfork" | "__cxa_thread_atexit_impl"
+            | "android_set_abort_message" => {
+                cpu.set_x(0, 0);
+            }
+            "pthread_cond_destroy" => {
+                self.cond_table.remove(&gpr[0]);
+                cpu.set_x(0, 0);
+            }
+            "pthread_getschedparam" => {
+                if gpr[1] != 0 { let _ = self.memory.write_u32(gpr[1], 0); } // SCHED_OTHER
+                if gpr[2] != 0 { let _ = self.memory.write_u32(gpr[2], 0); } // sched_priority = 0
+                cpu.set_x(0, 0);
+            }
+            "sched_get_priority_max" => {
+                let pol = gpr[0] as i32;
+                cpu.set_x(0, if pol == 1 || pol == 2 { 99 } else { 0 });
+            }
+            "sched_get_priority_min" => {
+                let pol = gpr[0] as i32;
+                cpu.set_x(0, if pol == 1 || pol == 2 { 1 } else { 0 });
+            }
+            "sched_getparam" => {
+                if gpr[1] != 0 { let _ = self.memory.write_u32(gpr[1], 0); }
+                cpu.set_x(0, 0);
+            }
+            "sched_getscheduler" => {
+                cpu.set_x(0, 0); // SCHED_OTHER
+            }
+            "sem_getvalue" => {
+                let v = self.memory.read_u32(gpr[0]).unwrap_or(0);
+                if gpr[1] != 0 { let _ = self.memory.write_u32(gpr[1], v); }
+                cpu.set_x(0, 0);
+            }
+            "__android_log_buf_write" => {
+                let tag = self.read_guest_cstr(gpr[2], 256);
+                let msg = self.read_guest_cstr(gpr[3], 4096);
+                eprintln!("[arm64-log] {tag}: {msg}");
+                cpu.set_x(0, 0);
+            }
+            "__assert2" => {
+                let file = self.read_guest_cstr(gpr[0], 512);
+                let line = gpr[1] as i32;
+                let func = self.read_guest_cstr(gpr[2], 256);
+                let expr = self.read_guest_cstr(gpr[3], 512);
+                return Err(format!("guest __assert2 failed at {file}:{line} in {func}: {expr}"));
+            }
+            "__strlen_chk" => {
+                let s = self.read_guest_cstr(gpr[0], 1 << 20);
+                cpu.set_x(0, s.len() as u64);
+            }
+            "__memchr_chk" => {
+                let ptr = gpr[0];
+                let needle = gpr[1] as u8;
+                let n = gpr[2] as usize;
+                let mut found = 0u64;
+                for i in 0..n {
+                    if self.memory.read_u8(ptr + i as u64).unwrap_or(0) == needle {
+                        found = ptr + i as u64;
+                        break;
+                    }
+                }
+                cpu.set_x(0, found);
+            }
+            "__FD_SET_chk" => {
+                let fd = gpr[0] as usize;
+                let set = gpr[1];
+                if set != 0 && fd < 1024 {
+                    let word_addr = set + ((fd / 64) * 8) as u64;
+                    let cur = self.memory.read_u64(word_addr).unwrap_or(0);
+                    let _ = self.memory.write_u64(word_addr, cur | (1u64 << (fd % 64)));
+                }
+                cpu.set_x(0, 0);
+            }
+            "__gnu_strerror_r" => {
+                let err = gpr[0] as i32;
+                let buf = gpr[1];
+                let n = gpr[2] as usize;
+                let msg = format!("error {err}");
+                let bytes = msg.as_bytes();
+                let copy = bytes.len().min(n.saturating_sub(1));
+                if buf != 0 && n > 0 {
+                    let _ = self.memory.write_bytes(buf, &bytes[..copy]);
+                    let _ = self.memory.write_u8(buf + copy as u64, 0);
+                }
+                cpu.set_x(0, buf);
+            }
+            "btowc" => {
+                let c = gpr[0] as i32;
+                if (0..=127).contains(&c) {
+                    cpu.set_x(0, c as u64);
+                } else {
+                    cpu.set_x(0, 0xFFFF_FFFF); // WEOF
+                }
+            }
+            "basename" => {
+                let p = gpr[0];
+                if p == 0 {
+                    cpu.set_x(0, 0);
+                } else {
+                    let s = self.read_guest_cstr(p, 4096);
+                    let trimmed = s.trim_end_matches('/');
+                    let off = if let Some(idx) = trimmed.rfind('/') { idx + 1 } else { 0 };
+                    cpu.set_x(0, p + off as u64);
+                }
+            }
+            "dladdr" => {
+                let info = gpr[1];
+                if info != 0 {
+                    let _ = self.memory.write_bytes(info, &[0u8; 32]);
+                }
+                cpu.set_x(0, 0);
+            }
+            "__system_property_find" => {
+                cpu.set_x(0, 0);
+            }
+            "__system_property_read" => {
+                if gpr[1] != 0 { let _ = self.memory.write_u8(gpr[1], 0); }
+                if gpr[2] != 0 { let _ = self.memory.write_u8(gpr[2], 0); }
                 cpu.set_x(0, 0);
             }
             "pthread_attr_getdetachstate" => {
@@ -4066,17 +4187,49 @@ impl Runtime {
                     cpu.set_x(0, if b == 0 { 0 } else { 1 });
                 }
             }
-            "ldexp" => {
+            "ldexp" | "scalbn" => {
                 let x = f64::from_bits(vec[0] as u64);
                 let exp = gpr[0] as i32;
                 let r = x * 2.0_f64.powi(exp);
                 cpu.set_v_d(0, r.to_bits());
             }
-            "ldexpf" => {
+            "ldexpf" | "scalbnf" => {
                 let x = f32::from_bits(vec[0] as u32);
                 let exp = gpr[0] as i32;
                 let r = x * 2.0_f32.powi(exp);
                 cpu.set_v_s(0, r.to_bits());
+            }
+            "log10" => {
+                let x = f64::from_bits(vec[0] as u64);
+                cpu.set_v_d(0, x.log10().to_bits());
+            }
+            "log10f" => {
+                let x = f32::from_bits(vec[0] as u32);
+                cpu.set_v_s(0, x.log10().to_bits());
+            }
+            "log2" => {
+                let x = f64::from_bits(vec[0] as u64);
+                cpu.set_v_d(0, x.log2().to_bits());
+            }
+            "modf" => {
+                let x = f64::from_bits(vec[0] as u64);
+                let iptr = gpr[0];
+                let ipart = x.trunc();
+                let frac = x - ipart;
+                if iptr != 0 {
+                    let _ = self.memory.write_u64(iptr, ipart.to_bits());
+                }
+                cpu.set_v_d(0, frac.to_bits());
+            }
+            "modff" => {
+                let x = f32::from_bits(vec[0] as u32);
+                let iptr = gpr[0];
+                let ipart = x.trunc();
+                let frac = x - ipart;
+                if iptr != 0 {
+                    let _ = self.memory.write_u32(iptr, ipart.to_bits());
+                }
+                cpu.set_v_s(0, frac.to_bits());
             }
             "time" => {
                 let secs = std::time::SystemTime::now()
