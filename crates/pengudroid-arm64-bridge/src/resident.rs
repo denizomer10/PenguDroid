@@ -3986,11 +3986,11 @@ impl Runtime {
             "strchr" | "__strchr_chk" => {
                 let ptr = arg(0, cpu);
                 let c = arg(1, cpu) as u8;
-                let s = self.memory.read_slice(ptr, 1 << 20).unwrap_or_default();
-                let mut found = 0;
-                for (i, b) in s.iter().enumerate() {
-                    if *b == c { found = ptr + i as u64; break; }
-                    if *b == 0 { break; }
+                let mut found = 0u64;
+                for i in 0u64..(1 << 20) {
+                    let Ok(b) = self.memory.read_u8(ptr.wrapping_add(i)) else { break; };
+                    if b == c { found = ptr.wrapping_add(i); break; }
+                    if b == 0 { break; }
                 }
                 cpu.set_x(0, found);
             }
@@ -4478,13 +4478,11 @@ impl Runtime {
             "strrchr" => {
                 let ptr = gpr[0];
                 let c = gpr[1] as u8;
-                let bytes = self.memory.read_slice(ptr, 1 << 20).unwrap_or_default();
-                let mut end = 0usize;
-                while end < bytes.len() && bytes[end] != 0 { end += 1; }
                 let mut found = 0u64;
-                if c == 0 { found = ptr + end as u64; }
-                else {
-                    for i in 0..end { if bytes[i] == c { found = ptr + i as u64; } }
+                for i in 0u64..(1 << 20) {
+                    let Ok(b) = self.memory.read_u8(ptr.wrapping_add(i)) else { break; };
+                    if b == c { found = ptr.wrapping_add(i); }
+                    if b == 0 { break; }
                 }
                 cpu.set_x(0, found);
             }
@@ -5554,23 +5552,22 @@ impl Runtime {
             "index" => {
                 let ptr = arg(0, cpu);
                 let c = arg(1, cpu) as u8;
-                let s = self.memory.read_slice(ptr, 1 << 20).unwrap_or_default();
-                let mut found = 0;
-                for (i, b) in s.iter().enumerate() {
-                    if *b == c { found = ptr + i as u64; break; }
-                    if *b == 0 { break; }
+                let mut found = 0u64;
+                for i in 0u64..(1 << 20) {
+                    let Ok(b) = self.memory.read_u8(ptr.wrapping_add(i)) else { break; };
+                    if b == c { found = ptr.wrapping_add(i); break; }
+                    if b == 0 { break; }
                 }
                 cpu.set_x(0, found);
             }
             "rindex" => {
                 let ptr = arg(0, cpu);
                 let c = arg(1, cpu) as u8;
-                let bytes = self.memory.read_slice(ptr, 1 << 20).unwrap_or_default();
-                let mut end = 0usize;
-                while end < bytes.len() && bytes[end] != 0 { end += 1; }
                 let mut found = 0u64;
-                if c == 0 { found = ptr + end as u64; } else {
-                    for i in 0..end { if bytes[i] == c { found = ptr + i as u64; } }
+                for i in 0u64..(1 << 20) {
+                    let Ok(b) = self.memory.read_u8(ptr.wrapping_add(i)) else { break; };
+                    if b == c { found = ptr.wrapping_add(i); }
+                    if b == 0 { break; }
                 }
                 cpu.set_x(0, found);
             }
