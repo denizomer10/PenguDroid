@@ -22,6 +22,8 @@ const SP_OFF: i32 = std::mem::offset_of!(Cpu, sp) as i32;
 const NZCV_OFF: i32 = std::mem::offset_of!(Cpu, nzcv) as i32;
 const V_OFF: i32 = std::mem::offset_of!(Cpu, v) as i32;
 const TLB_PTR_OFF: i32 = std::mem::offset_of!(GuestMemory, tlb) as i32;
+const JIT_ITERS_OFF: i32 = std::mem::offset_of!(Cpu, jit_iters) as i32;
+const SELF_LOOP_MAX_ITERS: u32 = 256;
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 extern "C" fn jit_mem_read(mem: *mut GuestMemory, addr: u64, size: u64) -> u64 {
@@ -203,14 +205,20 @@ impl Emitter {
 
     fn emit_prologue(&mut self) {
         // push r14; push r15; sub rsp, 8 (keeps 16-byte stack alignment for helper calls)
+        // [rsp] holds the self-loop iteration counter (starts at 1).
         // mov r15, rdi (cpu); mov r14, rsi (mem)
         self.bytes(&[0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x08]);
+        self.bytes(&[0x48, 0xC7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00]); // mov qword [rsp], 1
         self.bytes(&[0x49, 0x89, 0xFF]); // mov r15, rdi
         self.bytes(&[0x49, 0x89, 0xF6]); // mov r14, rsi
     }
 
     fn emit_epilogue_ret_rax(&mut self) {
+        // mov rcx, [rsp]; mov [r15 + JIT_ITERS_OFF], rcx
         // add rsp, 8; pop r15; pop r14; ret
+        self.bytes(&[0x48, 0x8B, 0x0C, 0x24]);
+        self.bytes(&[0x49, 0x89, 0x8F]);
+        self.i32(JIT_ITERS_OFF);
         self.bytes(&[0x48, 0x83, 0xC4, 0x08, 0x41, 0x5F, 0x41, 0x5E, 0xC3]);
     }
 
@@ -1235,9 +1243,10 @@ impl JitCache {
             (f, n)
         };
         if let Some(f) = func {
+            cpu.jit_iters = 1;
             cpu.pc = f(cpu as *mut Cpu, memory as *mut GuestMemory);
             self.executed_blocks += 1;
-            insns
+            insns.saturating_mul(cpu.jit_iters.max(1))
         } else {
             0
         }
@@ -1253,12 +1262,93 @@ impl JitCache {
         let code = self.code.as_mut()?;
         let mut em = Emitter::new();
         em.emit_prologue();
+        let loop_body = em.buf.len();
         let mut pc = start_pc;
         let mut count = 0usize;
         let mut exit_pc = start_pc;
         let mut rax_has_pc = false;
         while count < MAX_BLOCK_INSNS {
             let Ok(instr) = memory.fetch_u32(pc) else { break };
+            // In-block x86_64 self-loop chaining for B.cond / CBZ / CBNZ back to start_pc.
+            if (instr & 0xFF00_0010) == 0x5400_0000 {
+                let imm19 = ((instr >> 5) & 0x7FFFF) as i64;
+                let disp = ((imm19 << 45) >> 43) as i64;
+                let taken = (pc as i64).wrapping_add(disp) as u64;
+                if taken == start_pc {
+                    let fall = pc.wrapping_add(4);
+                    let cond = instr & 0xF;
+                    em.emit_eval_cond_al(cond);
+                    em.bytes(&[0x85, 0xC0]); // test eax, eax
+                    // je exit_fall
+                    em.bytes(&[0x0F, 0x84]);
+                    let je_fall = em.buf.len();
+                    em.i32(0);
+                    // cmp qword [rsp], SELF_LOOP_MAX_ITERS; jae exit_budget
+                    em.bytes(&[0x48, 0x81, 0x3C, 0x24]);
+                    em.u32(SELF_LOOP_MAX_ITERS);
+                    em.bytes(&[0x0F, 0x83]);
+                    let jae_budget = em.buf.len();
+                    em.i32(0);
+                    // inc qword [rsp]; jmp loop_body
+                    em.bytes(&[0x48, 0xFF, 0x04, 0x24]);
+                    em.bytes(&[0xE9]);
+                    let rel = (loop_body as i64 - (em.buf.len() as i64 + 4)) as i32;
+                    em.i32(rel);
+                    // exit_budget: mov rax, start_pc; epilogue
+                    let budget_pos = em.buf.len();
+                    em.emit_ret_pc(start_pc);
+                    // exit_fall:
+                    let fall_pos = em.buf.len();
+                    let patch = |buf: &mut [u8], at: usize, tgt: usize| {
+                        let r = (tgt as i64 - (at as i64 + 4)) as i32;
+                        buf[at..at + 4].copy_from_slice(&r.to_le_bytes());
+                    };
+                    patch(&mut em.buf, je_fall, fall_pos);
+                    patch(&mut em.buf, jae_budget, budget_pos);
+                    exit_pc = fall;
+                    count += 1;
+                    break;
+                }
+            } else if (instr & 0x7E00_0000) == 0x3400_0000 {
+                let sf = (instr >> 31) != 0;
+                let is_nz = ((instr >> 24) & 1) != 0;
+                let imm19 = ((instr >> 5) & 0x7FFFF) as i64;
+                let disp = ((imm19 << 45) >> 43) as i64;
+                let taken = (pc as i64).wrapping_add(disp) as u64;
+                if taken == start_pc {
+                    let fall = pc.wrapping_add(4);
+                    let rt = instr & 31;
+                    em.load_rax(rt, sf, false);
+                    em.bytes(&[0x48, 0x85, 0xC0]); // test rax, rax
+                    // If NOT taken -> exit_fall
+                    em.bytes(&[0x0F, if is_nz { 0x84 } else { 0x85 }]);
+                    let j_fall = em.buf.len();
+                    em.i32(0);
+                    // cmp qword [rsp], SELF_LOOP_MAX_ITERS; jae exit_budget
+                    em.bytes(&[0x48, 0x81, 0x3C, 0x24]);
+                    em.u32(SELF_LOOP_MAX_ITERS);
+                    em.bytes(&[0x0F, 0x83]);
+                    let jae_budget = em.buf.len();
+                    em.i32(0);
+                    // inc qword [rsp]; jmp loop_body
+                    em.bytes(&[0x48, 0xFF, 0x04, 0x24]);
+                    em.bytes(&[0xE9]);
+                    let rel = (loop_body as i64 - (em.buf.len() as i64 + 4)) as i32;
+                    em.i32(rel);
+                    let budget_pos = em.buf.len();
+                    em.emit_ret_pc(start_pc);
+                    let fall_pos = em.buf.len();
+                    let patch = |buf: &mut [u8], at: usize, tgt: usize| {
+                        let r = (tgt as i64 - (at as i64 + 4)) as i32;
+                        buf[at..at + 4].copy_from_slice(&r.to_le_bytes());
+                    };
+                    patch(&mut em.buf, j_fall, fall_pos);
+                    patch(&mut em.buf, jae_budget, budget_pos);
+                    exit_pc = fall;
+                    count += 1;
+                    break;
+                }
+            }
             match em.lower(pc, instr) {
                 Ok(None) => {
                     pc = pc.wrapping_add(4);

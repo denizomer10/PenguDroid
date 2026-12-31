@@ -23,6 +23,8 @@ pub struct Cpu {
     pub fpsr: u32,
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
+    /// Iteration count executed by the most recent JIT block call (for self-loop chaining).
+    pub jit_iters: u64,
 }
 
 impl Default for Cpu {
@@ -43,6 +45,7 @@ impl Cpu {
             fpsr: 0,
             tpidr_el0: 0,
             tpidrro_el0: 0,
+            jit_iters: 1,
         }
     }
 
