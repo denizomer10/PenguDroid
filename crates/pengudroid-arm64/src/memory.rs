@@ -160,16 +160,15 @@ impl Default for TlbEntry {
 }
 
 pub struct GuestMemory {
-    pages: HashMap<u64, Box<[u8; PAGE_SIZE]>, FxBuildHasher>,
-    /// Direct-mapped 1024-entry TLB for fast interpreter and inline-JIT loads/stores.
-    /// Cleared whenever `map_zero` replaces backing page boxes.
+    /// Shared page table. Each mapped 4 KiB page lives inside a heap `Box` that
+    /// is never replaced or dropped while mapped (`map_zero` zeroes existing
+    /// boxes in place), so raw page pointers cached in per-thread TLBs stay
+    /// valid even when other threads map new pages concurrently.
+    pages: std::sync::Arc<std::sync::RwLock<HashMap<u64, Box<[u8; PAGE_SIZE]>, FxBuildHasher>>>,
+    /// Direct-mapped 1024-entry per-thread TLB for fast interpreter and
+    /// inline-JIT loads/stores (zero locks on TLB hit).
     pub tlb: Box<[TlbEntry; TLB_SIZE]>,
-    /// Last-page cache for reads (instruction fetch hits the same page for
-    /// thousands of steps). The pointer targets a heap `Box` owned by
-    /// `pages`; its pointee address is stable across map growth, and the
-    /// cache is cleared whenever `map_zero` replaces boxes. Access is
-    /// through `UnsafeCell` because reads take `&self`; callers serialize
-    /// access to a `GuestMemory` (bridge state lock / single-threaded use).
+    /// Per-thread last-page caches. See `pages` safety note above.
     read_cache: std::cell::UnsafeCell<Option<(u64, usize)>>,
     write_cache: std::cell::UnsafeCell<Option<(u64, usize)>>,
     fetch_cache: std::cell::UnsafeCell<Option<(u64, usize)>>,
@@ -181,7 +180,7 @@ pub struct GuestMemory {
 impl Default for GuestMemory {
     fn default() -> Self {
         Self {
-            pages: HashMap::default(),
+            pages: std::sync::Arc::new(std::sync::RwLock::new(HashMap::default())),
             tlb: vec![TlbEntry::default(); TLB_SIZE]
                 .into_boxed_slice()
                 .try_into()
@@ -196,8 +195,9 @@ impl Default for GuestMemory {
 
 impl Clone for GuestMemory {
     fn clone(&self) -> Self {
+        let pages_copy = self.pages.read().unwrap().clone();
         Self {
-            pages: self.pages.clone(),
+            pages: std::sync::Arc::new(std::sync::RwLock::new(pages_copy)),
             host_access: self.host_access,
             // Never copy raw-pointer caches: they point into `self.pages`.
             tlb: vec![TlbEntry::default(); TLB_SIZE]
@@ -211,10 +211,16 @@ impl Clone for GuestMemory {
     }
 }
 
+// SAFETY: `pages` is `Arc<RwLock<_>>`, and the raw-pointer caches (`tlb`,
+// `read_cache`, `write_cache`, `fetch_cache`) are strictly per-instance and
+// only ever point to heap-pinned `[u8; PAGE_SIZE]` boxes owned by `pages`.
+unsafe impl Send for GuestMemory {}
+
 impl fmt::Debug for GuestMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.pages.read().map(|p| p.len()).unwrap_or(0);
         f.debug_struct("GuestMemory")
-            .field("pages", &self.pages.len())
+            .field("pages", &len)
             .finish()
     }
 }
@@ -225,9 +231,25 @@ impl GuestMemory {
         Self::default()
     }
 
+    /// Create a thread-local view sharing the same backing guest RAM with a
+    /// fresh private TLB and page caches (for real multicore execution).
+    pub fn share(&self) -> Self {
+        Self {
+            pages: std::sync::Arc::clone(&self.pages),
+            host_access: self.host_access,
+            tlb: vec![TlbEntry::default(); TLB_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+            read_cache: std::cell::UnsafeCell::new(None),
+            write_cache: std::cell::UnsafeCell::new(None),
+            fetch_cache: std::cell::UnsafeCell::new(None),
+        }
+    }
+
     /// Number of mapped 4 KiB pages.
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        self.pages.read().unwrap().len()
     }
 
     /// Whether the page containing `addr` is mapped.
@@ -236,7 +258,7 @@ impl GuestMemory {
             return false;
         }
         let page = addr & !(PAGE_SIZE as u64 - 1);
-        self.pages.contains_key(&page)
+        self.pages.read().unwrap().contains_key(&page)
     }
 
     fn validate_range(addr: u64, len: usize) -> Result<u64, MemoryError> {
@@ -289,8 +311,9 @@ impl GuestMemory {
         let start_page = addr & !(PAGE_SIZE as u64 - 1);
         let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
         let mut page = start_page;
+        let mut pages = self.pages.write().unwrap();
         loop {
-            self.pages.entry(page).or_insert_with(Self::new_page);
+            pages.entry(page).or_insert_with(Self::new_page);
             if page == last_page {
                 break;
             }
@@ -299,25 +322,23 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Map `[addr, addr + size)` as zero-filled pages, clearing any previously
-    /// mapped pages in that range.
+    /// Map `[addr, addr + size)` as zero-filled pages, zeroing any previously
+    /// mapped pages in place (keeping backing `Box` pointers valid across
+    /// concurrent `GuestMemory::share()` views).
     pub fn map_zero(&mut self, addr: u64, size: u64) -> Result<(), MemoryError> {
         if size == 0 {
             return Ok(());
-        }
-        *self.read_cache.get_mut() = None;
-        *self.write_cache.get_mut() = None;
-        *self.fetch_cache.get_mut() = None;
-        for entry in self.tlb.iter_mut() {
-            entry.tag = u64::MAX;
-            entry.ptr = 0;
         }
         let end = Self::validate_map(addr, size)?;
         let start_page = addr & !(PAGE_SIZE as u64 - 1);
         let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
         let mut page = start_page;
+        let mut pages = self.pages.write().unwrap();
         loop {
-            self.pages.insert(page, Self::new_page());
+            match pages.get_mut(&page) {
+                Some(existing) => existing.fill(0),
+                None => { pages.insert(page, Self::new_page()); }
+            }
             if page == last_page {
                 break;
             }
@@ -341,7 +362,7 @@ impl GuestMemory {
         if page == 0 || page >= MAX_USER_ADDR {
             return Err(MemoryError::ForbiddenAddress(addr));
         }
-        self.pages.entry(page).or_insert_with(Self::new_page);
+        self.pages.write().unwrap().entry(page).or_insert_with(Self::new_page);
         Ok(())
     }
 
@@ -353,8 +374,9 @@ impl GuestMemory {
         let start_page = addr & !(PAGE_SIZE as u64 - 1);
         let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
         let mut page = start_page;
+        let pages = self.pages.read().unwrap();
         loop {
-            if !self.pages.contains_key(&page) {
+            if !pages.contains_key(&page) {
                 return Err(MemoryError::Unmapped(page));
             }
             if page == last_page {
@@ -373,7 +395,8 @@ impl GuestMemory {
                 return Ok(*addr as *const [u8; PAGE_SIZE]);
             }
         }
-        let page = self.pages.get(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
+        let pages = self.pages.read().unwrap();
+        let page = pages.get(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
         let ptr: *const [u8; PAGE_SIZE] = &**page;
         unsafe { *self.read_cache.get() = Some((page_addr, ptr as usize)); }
         Ok(ptr)
@@ -390,13 +413,13 @@ impl GuestMemory {
         let page_addr = addr & !(PAGE_SIZE as u64 - 1);
         let off = (addr - page_addr) as usize;
         if off + 4 <= PAGE_SIZE {
-            // SAFETY: see `read_cache` docs; fetch cache is cleared by
-            // `map_zero` along with the other caches.
+            // SAFETY: see `read_cache` docs; backing boxes are pinned in place.
             let cached = unsafe { &*self.fetch_cache.get() };
             let ptr: *const [u8; PAGE_SIZE] = match cached {
                 Some((cached_page, a)) if *cached_page == page_addr => *a as *const [u8; PAGE_SIZE],
                 _ => {
-                    let page = self.pages.get(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
+                    let pages = self.pages.read().unwrap();
+                    let page = pages.get(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
                     let ptr: *const [u8; PAGE_SIZE] = &**page;
                     unsafe { *self.fetch_cache.get() = Some((page_addr, ptr as usize)); }
                     ptr
@@ -418,8 +441,9 @@ impl GuestMemory {
         if page_addr >= MAX_USER_ADDR {
             return None;
         }
-        let page = self.pages.get_mut(&page_addr)?;
-        let ptr = page.as_mut_ptr();
+        let pages = self.pages.read().unwrap();
+        let page = pages.get(&page_addr)?;
+        let ptr = page.as_ptr() as *mut u8;
         let slot = ((page_addr >> 12) as usize) & TLB_MASK;
         self.tlb[slot] = TlbEntry { tag: page_addr, ptr: ptr as u64 };
         Some(ptr)
@@ -548,12 +572,12 @@ impl GuestMemory {
         self.check_mapped(addr, dst.len())?;
         let mut cur = addr;
         let mut out = 0usize;
+        let pages = self.pages.read().unwrap();
         while out < dst.len() {
             let page_addr = cur & !(PAGE_SIZE as u64 - 1);
             let off = (cur - page_addr) as usize;
             let take = (PAGE_SIZE - off).min(dst.len() - out);
-            let page = self
-                .pages
+            let page = pages
                 .get(&page_addr)
                 .ok_or(MemoryError::Unmapped(page_addr))?;
             dst[out..out + take].copy_from_slice(&page[off..off + take]);
@@ -575,16 +599,15 @@ impl GuestMemory {
             let page_addr = addr & !(PAGE_SIZE as u64 - 1);
             let off = (addr - page_addr) as usize;
             if off + src.len() <= PAGE_SIZE {
-                // SAFETY: `&mut self` guarantees exclusivity; the cached
-                // pointer targets a box owned by `pages` and is cleared by
-                // `map_zero` before any box is replaced.
+                // SAFETY: backing boxes are heap-pinned for the lifetime of `pages`.
                 let ptr: *mut [u8; PAGE_SIZE] = {
                     let cached = unsafe { &*self.write_cache.get() };
                     match cached {
                         Some((cached_page, addr)) if *cached_page == page_addr => *addr as *mut [u8; PAGE_SIZE],
                         _ => {
-                            let page = self.pages.get_mut(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
-                            let ptr: *mut [u8; PAGE_SIZE] = &mut **page;
+                            let pages = self.pages.read().unwrap();
+                            let page = pages.get(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
+                            let ptr = page.as_ptr() as *mut [u8; PAGE_SIZE];
                             unsafe { *self.write_cache.get() = Some((page_addr, ptr as usize)); }
                             ptr
                         }
@@ -598,12 +621,12 @@ impl GuestMemory {
         self.check_mapped(addr, src.len())?;
         let mut cur = addr;
         let mut input = 0usize;
+        let mut pages = self.pages.write().unwrap();
         while input < src.len() {
             let page_addr = cur & !(PAGE_SIZE as u64 - 1);
             let off = (cur - page_addr) as usize;
             let take = (PAGE_SIZE - off).min(src.len() - input);
-            let page = self
-                .pages
+            let page = pages
                 .get_mut(&page_addr)
                 .ok_or(MemoryError::Unmapped(page_addr))?;
             page[off..off + take].copy_from_slice(&src[input..input + take]);
@@ -719,6 +742,34 @@ mod tests {
         mem.write_u32(0x10FFC, 0).unwrap();
         assert_eq!(mem.write_u32(0x10FFE, 0xdeadbeef), Err(MemoryError::Unmapped(0x11000)));
         assert_eq!(mem.read_u32(0x10FFC).unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_memory_multicore_views() {
+        let mut main_mem = GuestMemory::new();
+        let base = 0x5_0000_0000u64;
+        main_mem.map_zero(base, 4 * PAGE_SIZE as u64).unwrap();
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let mut view = main_mem.share();
+            handles.push(std::thread::spawn(move || {
+                // Concurrent map of a fresh private page + write/read via shared view.
+                let priv_page = base + (10 + t) * PAGE_SIZE as u64;
+                view.map_zero(priv_page, PAGE_SIZE as u64).unwrap();
+                view.write_u64(priv_page, 0xCAFE_0000 + t).unwrap();
+                assert_eq!(view.read_u64(priv_page).unwrap(), 0xCAFE_0000 + t);
+                // Write disjoint slot on shared page 0.
+                view.write_u64(base + t * 8, 0xBEEF_0000 + t).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        for t in 0..4u64 {
+            assert_eq!(main_mem.read_u64(base + t * 8).unwrap(), 0xBEEF_0000 + t);
+            let priv_page = base + (10 + t) * PAGE_SIZE as u64;
+            assert_eq!(main_mem.read_u64(priv_page).unwrap(), 0xCAFE_0000 + t);
+        }
     }
 
     #[test]
