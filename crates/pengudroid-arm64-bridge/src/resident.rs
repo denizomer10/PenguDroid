@@ -3182,6 +3182,9 @@ impl Runtime {
     }
 
     fn set_blocked_current(&mut self, state: BlockedState) {
+        if self.current_tid == 1 && std::env::var_os("PENGUDROID_MC_TRACE").is_some() && !matches!(state, BlockedState::SleepUntil(_)) {
+            eprintln!("[mc-trace] tid=1 blocked={state:?}");
+        }
         if self.current_tid == 1 {
             self.main_blocked = state;
         } else if let Some(t) = self.guest_threads.get_mut(&self.current_tid) {

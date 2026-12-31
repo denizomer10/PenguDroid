@@ -572,6 +572,9 @@ impl SharedSync {
     }
 
     pub fn cond_signal(&self, cond: u64) {
+        if std::env::var_os("PENGUDROID_MC_TRACE").is_some() {
+            eprintln!("[mc-trace] cond_signal cond=0x{cond:x}");
+        }
         let mut map = self.conds.lock().unwrap();
         *map.entry(cond).or_insert(0) += 1;
         self.cond_cv.notify_one();
