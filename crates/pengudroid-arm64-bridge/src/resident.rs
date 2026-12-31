@@ -69,7 +69,11 @@ fn use_jit() -> bool {
 
 fn multicore_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("PENGUDROID_MULTICORE").is_some())
+    *V.get_or_init(|| {
+        std::env::var("PENGUDROID_MULTICORE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
 }
 
 fn main_slice_limit() -> u64 {

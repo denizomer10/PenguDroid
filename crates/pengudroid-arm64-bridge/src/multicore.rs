@@ -307,6 +307,71 @@ fn worker_dispatch_import(
             }
             cpu.set_x(0, len);
         }
+        "vsnprintf" => {
+            // Copy format string safely into `dst` up to `size - 1` bytes (NUL-terminated).
+            let dst = x0;
+            let cap = x1 as usize;
+            let fmt = x2;
+            if cap > 0 && dst != 0 && fmt != 0 {
+                let s = worker_read_cstr(mem, fmt, cap.saturating_sub(1));
+                let _ = mem.write_bytes(dst, &s);
+                let _ = mem.write_u8(dst + s.len() as u64, 0);
+                cpu.set_x(0, s.len() as u64);
+            } else {
+                cpu.set_x(0, 0);
+            }
+        }
+        "qsort" => {
+            // Delegate qsort safely inside worker using a tiny in-place insertion/merge
+            // over guest element buffers via a nested JIT/InstCache comparator call.
+            let base = x0;
+            let count = x1 as usize;
+            let elem_sz = x2 as usize;
+            let compar = cpu.x(3);
+            if count > 1 && elem_sz > 0 && elem_sz <= 4096 && compar != 0 {
+                let mut tmp_a = vec![0u8; elem_sz];
+                let mut tmp_b = vec![0u8; elem_sz];
+                let call_cmp = |a_addr: u64, b_addr: u64, mem: &mut GuestMemory, sp: u64| -> i32 {
+                    let mut c = Cpu::new();
+                    c.pc = compar;
+                    c.set_sp(sp.wrapping_sub(0x4000) & !0xF);
+                    c.set_x(0, a_addr);
+                    c.set_x(1, b_addr);
+                    c.set_x(30, sentinel);
+                    let mut ic = InstCache::new();
+                    let mut hooks = WorkerNoHooks;
+                    for _ in 0..10_000 {
+                        if c.pc == sentinel {
+                            break;
+                        }
+                        if ic.step_cached(&mut c, mem, &mut hooks).is_err() {
+                            break;
+                        }
+                    }
+                    c.x(0) as u32 as i32
+                };
+                let sp = cpu.sp;
+                // Simple shell/insertion sort that keeps allocations tiny and handles all guest comparators.
+                for i in 1..count {
+                    let mut j = i;
+                    while j > 0 {
+                        let addr_prev = base + ((j - 1) * elem_sz) as u64;
+                        let addr_cur = base + (j * elem_sz) as u64;
+                        if call_cmp(addr_prev, addr_cur, mem, sp) <= 0 {
+                            break;
+                        }
+                        if mem.read_bytes(addr_prev, &mut tmp_a).is_ok()
+                            && mem.read_bytes(addr_cur, &mut tmp_b).is_ok()
+                        {
+                            let _ = mem.write_bytes(addr_prev, &tmp_b);
+                            let _ = mem.write_bytes(addr_cur, &tmp_a);
+                        }
+                        j -= 1;
+                    }
+                }
+            }
+            cpu.set_x(0, 0);
+        }
         "strcmp" => {
             let a = worker_read_cstr(mem, x0, 1 << 16);
             let b = worker_read_cstr(mem, x1, 1 << 16);
