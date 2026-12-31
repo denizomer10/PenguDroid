@@ -55,7 +55,7 @@ fn trace_gl() -> bool {
 #[inline]
 fn use_jit() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_NO_JIT").is_none())
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_JIT").is_some())
 }
 
 #[inline]
