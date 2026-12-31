@@ -534,6 +534,62 @@ impl Emitter {
             }
             return Ok(Some(u64::MAX)); // sentinel: rax already set
         }
+        // LDP / STP (integer 32-bit & 64-bit: post-index, signed offset, pre-index)
+        if (instr & 0x3E00_0000) == 0x2800_0000 {
+            let opc = (instr >> 30) & 3;
+            let mode = (instr >> 23) & 3;
+            if (opc != 0 && opc != 2) || mode == 0 { return Err(()); }
+            let is64 = opc == 2;
+            let is_load = ((instr >> 22) & 1) != 0;
+            let scale = if is64 { 3 } else { 2 };
+            let nbytes = 1u64 << scale;
+            let imm7 = ((instr >> 15) & 0x7F) as i64;
+            let imm = ((imm7 << 57) >> 57) << scale;
+            let rt2 = (instr >> 10) & 31;
+            let rn = (instr >> 5) & 31;
+            let rt = instr & 31;
+            // Compute effective addr in rax
+            self.load_rax(rn, true, true);
+            if mode == 2 || mode == 3 {
+                if imm != 0 {
+                    self.mov_rcx_imm64(imm as u64);
+                    self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                }
+                if mode == 3 {
+                    self.store_rax(rn, true, true); // pre-index writeback
+                }
+            }
+            // Save addr on host stack (16-byte aligned: push rax; sub rsp, 8)
+            self.bytes(&[0x50, 0x48, 0x83, 0xEC, 0x08]);
+            if is_load {
+                self.emit_call_mem_read(nbytes);
+                self.store_rax(rt, is64, false);
+                // Reload addr from [rsp + 8] and add nbytes
+                self.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp+8]
+                self.mov_rcx_imm64(nbytes);
+                self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                self.emit_call_mem_read(nbytes);
+                self.store_rax(rt2, is64, false);
+            } else {
+                self.load_rcx(rt, is64);
+                self.emit_call_mem_write(nbytes);
+                self.bytes(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax, [rsp+8]
+                self.mov_rcx_imm64(nbytes);
+                self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                self.load_rcx(rt2, is64);
+                self.emit_call_mem_write(nbytes);
+            }
+            // Restore addr and pop alignment pad
+            self.bytes(&[0x48, 0x83, 0xC4, 0x08, 0x58]); // add rsp, 8; pop rax
+            if mode == 1 {
+                if imm != 0 {
+                    self.mov_rcx_imm64(imm as u64);
+                    self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                }
+                self.store_rax(rn, true, true); // post-index writeback
+            }
+            return Ok(None);
+        }
         // LDR / STR (unsigned offset): integer (8/16/32/64) and FP/SIMD scalar S/D
         if (instr & 0x3B00_0000) == 0x3900_0000 {
             let size = (instr >> 30) & 3;
