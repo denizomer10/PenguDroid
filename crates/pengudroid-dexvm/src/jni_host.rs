@@ -237,13 +237,37 @@ pub fn jni_env_ptr() -> *mut c_void {
         t[102] = jni_get_float_field as *const () as usize;
         t[103] = jni_get_double_field as *const () as usize;
         t[104] = jni_set_object_field as *const () as usize;
+        t[5] = jni_define_class as *const () as usize;
+        t[12] = jni_to_reflected_field as *const () as usize;
+        t[18] = jni_fatal_error as *const () as usize;
         t[105] = jni_set_boolean_field as *const () as usize;
+        t[106] = jni_set_byte_field as *const () as usize;
+        t[107] = jni_set_char_field as *const () as usize;
+        t[108] = jni_set_short_field as *const () as usize;
         t[109] = jni_set_int_field as *const () as usize;
         t[110] = jni_set_long_field as *const () as usize;
+        t[111] = jni_set_float_field as *const () as usize;
+        t[112] = jni_set_double_field as *const () as usize;
         t[113] = jni_get_static_method_id as *const () as usize;
         t[144] = jni_get_static_field_id as *const () as usize;
         t[145] = jni_get_static_object_field as *const () as usize;
+        t[146] = jni_get_static_boolean_field as *const () as usize;
+        t[147] = jni_get_static_byte_field as *const () as usize;
+        t[148] = jni_get_static_char_field as *const () as usize;
+        t[149] = jni_get_static_short_field as *const () as usize;
         t[150] = jni_get_static_int_field as *const () as usize;
+        t[151] = jni_get_static_long_field as *const () as usize;
+        t[152] = jni_get_static_float_field as *const () as usize;
+        t[153] = jni_get_static_double_field as *const () as usize;
+        t[154] = jni_set_static_object_field as *const () as usize;
+        t[155] = jni_set_static_boolean_field as *const () as usize;
+        t[156] = jni_set_static_byte_field as *const () as usize;
+        t[157] = jni_set_static_char_field as *const () as usize;
+        t[158] = jni_set_static_short_field as *const () as usize;
+        t[159] = jni_set_static_int_field as *const () as usize;
+        t[160] = jni_set_static_long_field as *const () as usize;
+        t[161] = jni_set_static_float_field as *const () as usize;
+        t[162] = jni_set_static_double_field as *const () as usize;
         t[163] = crate::jni_strings::new_string as *const () as usize;
         t[164] = crate::jni_strings::get_string_length as *const () as usize;
         t[165] = crate::jni_strings::get_string_chars as *const () as usize;
@@ -740,6 +764,121 @@ unsafe extern "C" fn jni_set_long_field(_env: *mut c_void, obj: *mut c_void, fid
     if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj as ObjId) {
         fields.insert(fname, Value::Long(val));
     }
+}
+
+unsafe extern "C" fn jni_define_class(_env: *mut c_void, _name: *const c_char, _loader: *mut c_void, _buf: *const i8, _len: c_int) -> *mut c_void {
+    std::ptr::null_mut()
+}
+unsafe extern "C" fn jni_to_reflected_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, is_static: u8) -> *mut c_void {
+    let entry = jni_state().lock().unwrap().field_ids.get(fid as usize).cloned();
+    entry.map(|(class, name, sig)| crate::reflection::method(&class, &name, &sig, if is_static != 0 { 9 } else { 1 }) as *mut c_void)
+        .unwrap_or(std::ptr::null_mut())
+}
+unsafe extern "C" fn jni_fatal_error(_env: *mut c_void, msg: *const c_char) {
+    let text = if msg.is_null() { "<null>" } else { CStr::from_ptr(msg).to_str().unwrap_or("<utf8>") };
+    eprintln!("[pengu-jni] FatalError: {text}");
+}
+unsafe extern "C" fn jni_set_byte_field(_env: *mut c_void, obj: *mut c_void, fid: *mut c_void, val: i8) {
+    if obj.is_null() { return; }
+    let mut st = jni_state().lock().unwrap();
+    let Some((_, fname, _)) = st.field_ids.get(fid as usize).cloned() else { return; };
+    if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj as ObjId) { fields.insert(fname, Value::Int(val as i32)); }
+}
+unsafe extern "C" fn jni_set_char_field(_env: *mut c_void, obj: *mut c_void, fid: *mut c_void, val: u16) {
+    if obj.is_null() { return; }
+    let mut st = jni_state().lock().unwrap();
+    let Some((_, fname, _)) = st.field_ids.get(fid as usize).cloned() else { return; };
+    if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj as ObjId) { fields.insert(fname, Value::Int(val as i32)); }
+}
+unsafe extern "C" fn jni_set_short_field(_env: *mut c_void, obj: *mut c_void, fid: *mut c_void, val: i16) {
+    if obj.is_null() { return; }
+    let mut st = jni_state().lock().unwrap();
+    let Some((_, fname, _)) = st.field_ids.get(fid as usize).cloned() else { return; };
+    if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj as ObjId) { fields.insert(fname, Value::Int(val as i32)); }
+}
+unsafe extern "C" fn jni_set_float_field(_env: *mut c_void, obj: *mut c_void, fid: *mut c_void, val: f32) {
+    if obj.is_null() { return; }
+    let mut st = jni_state().lock().unwrap();
+    let Some((_, fname, _)) = st.field_ids.get(fid as usize).cloned() else { return; };
+    if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj as ObjId) { fields.insert(fname, Value::Float(val)); }
+}
+unsafe extern "C" fn jni_set_double_field(_env: *mut c_void, obj: *mut c_void, fid: *mut c_void, val: f64) {
+    if obj.is_null() { return; }
+    let mut st = jni_state().lock().unwrap();
+    let Some((_, fname, _)) = st.field_ids.get(fid as usize).cloned() else { return; };
+    if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj as ObjId) { fields.insert(fname, Value::Double(val)); }
+}
+
+fn static_field_key(fid: *mut c_void) -> Option<String> {
+    let st = jni_state().lock().unwrap();
+    let (cname, fname, _) = st.field_ids.get(fid as usize)?;
+    Some(format!("{cname}.{fname}"))
+}
+
+unsafe extern "C" fn jni_get_static_boolean_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> u8 {
+    let Some(key) = static_field_key(fid) else { return 0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| v.as_int().ok()).map(|i| u8::from(i != 0)).unwrap_or(0)
+}
+unsafe extern "C" fn jni_get_static_byte_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> i8 {
+    let Some(key) = static_field_key(fid) else { return 0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| v.as_int().ok()).unwrap_or(0) as i8
+}
+unsafe extern "C" fn jni_get_static_char_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> u16 {
+    let Some(key) = static_field_key(fid) else { return 0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| v.as_int().ok()).unwrap_or(0) as u16
+}
+unsafe extern "C" fn jni_get_static_short_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> i16 {
+    let Some(key) = static_field_key(fid) else { return 0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| v.as_int().ok()).unwrap_or(0) as i16
+}
+unsafe extern "C" fn jni_get_static_long_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> i64 {
+    let Some(key) = static_field_key(fid) else { return 0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| match v { Value::Long(l) => Some(*l), Value::Int(i) => Some(*i as i64), _ => None }).unwrap_or(0)
+}
+unsafe extern "C" fn jni_get_static_float_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> f32 {
+    let Some(key) = static_field_key(fid) else { return 0.0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| if let Value::Float(f) = v { Some(*f) } else { None }).unwrap_or(0.0)
+}
+unsafe extern "C" fn jni_get_static_double_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void) -> f64 {
+    let Some(key) = static_field_key(fid) else { return 0.0; };
+    global_statics().lock().unwrap().get(&key).and_then(|v| if let Value::Double(d) = v { Some(*d) } else { None }).unwrap_or(0.0)
+}
+
+unsafe extern "C" fn jni_set_static_object_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: *mut c_void) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Ref(if val.is_null() { None } else { Some(val as ObjId) }));
+}
+unsafe extern "C" fn jni_set_static_boolean_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: u8) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Int(if val != 0 { 1 } else { 0 }));
+}
+unsafe extern "C" fn jni_set_static_byte_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: i8) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Int(val as i32));
+}
+unsafe extern "C" fn jni_set_static_char_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: u16) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Int(val as i32));
+}
+unsafe extern "C" fn jni_set_static_short_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: i16) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Int(val as i32));
+}
+unsafe extern "C" fn jni_set_static_int_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: c_int) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Int(val));
+}
+unsafe extern "C" fn jni_set_static_long_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: i64) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Long(val));
+}
+unsafe extern "C" fn jni_set_static_float_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: f32) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Float(val));
+}
+unsafe extern "C" fn jni_set_static_double_field(_env: *mut c_void, _cls: *mut c_void, fid: *mut c_void, val: f64) {
+    let Some(key) = static_field_key(fid) else { return; };
+    global_statics().lock().unwrap().insert(key, Value::Double(val));
 }
 
 unsafe extern "C" fn jni_get_int_field(
