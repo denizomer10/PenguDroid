@@ -140,9 +140,30 @@ pub trait Memory {
 /// segments/heaps stay well below this; Linux executable/heap/stack mappings live above it.
 pub const HOST_ACCESS_MIN: u64 = 0x4000_0000_0000;
 
-#[derive(Default)]
+/// Number of entries in the direct-mapped guest TLB (must be a power of two).
+pub const TLB_SIZE: usize = 1024;
+pub const TLB_MASK: usize = TLB_SIZE - 1;
+
+/// One direct-mapped TLB entry mapping a 4 KiB guest page address to the host
+/// pointer of its backing `[u8; PAGE_SIZE]`. `tag == u64::MAX` means empty.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TlbEntry {
+    pub tag: u64,
+    pub ptr: u64,
+}
+
+impl Default for TlbEntry {
+    fn default() -> Self {
+        Self { tag: u64::MAX, ptr: 0 }
+    }
+}
+
 pub struct GuestMemory {
     pages: HashMap<u64, Box<[u8; PAGE_SIZE]>, FxBuildHasher>,
+    /// Direct-mapped 1024-entry TLB for fast interpreter and inline-JIT loads/stores.
+    /// Cleared whenever `map_zero` replaces backing page boxes.
+    pub tlb: Box<[TlbEntry; TLB_SIZE]>,
     /// Last-page cache for reads (instruction fetch hits the same page for
     /// thousands of steps). The pointer targets a heap `Box` owned by
     /// `pages`; its pointee address is stable across map growth, and the
@@ -157,12 +178,32 @@ pub struct GuestMemory {
     pub host_access: bool,
 }
 
+impl Default for GuestMemory {
+    fn default() -> Self {
+        Self {
+            pages: HashMap::default(),
+            tlb: vec![TlbEntry::default(); TLB_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+            read_cache: std::cell::UnsafeCell::new(None),
+            write_cache: std::cell::UnsafeCell::new(None),
+            fetch_cache: std::cell::UnsafeCell::new(None),
+            host_access: false,
+        }
+    }
+}
+
 impl Clone for GuestMemory {
     fn clone(&self) -> Self {
         Self {
             pages: self.pages.clone(),
             host_access: self.host_access,
-            // Never copy the raw-pointer cache: it points into `self.pages`.
+            // Never copy raw-pointer caches: they point into `self.pages`.
+            tlb: vec![TlbEntry::default(); TLB_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
             read_cache: std::cell::UnsafeCell::new(None),
             write_cache: std::cell::UnsafeCell::new(None),
             fetch_cache: std::cell::UnsafeCell::new(None),
@@ -267,6 +308,10 @@ impl GuestMemory {
         *self.read_cache.get_mut() = None;
         *self.write_cache.get_mut() = None;
         *self.fetch_cache.get_mut() = None;
+        for entry in self.tlb.iter_mut() {
+            entry.tag = u64::MAX;
+            entry.ptr = 0;
+        }
         let end = Self::validate_map(addr, size)?;
         let start_page = addr & !(PAGE_SIZE as u64 - 1);
         let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
@@ -367,6 +412,19 @@ impl GuestMemory {
         Ok(u32::from_le_bytes(b))
     }
 
+    /// Populate the direct-mapped TLB slot for `page_addr` if mapped.
+    #[inline]
+    pub fn fill_tlb(&mut self, page_addr: u64) -> Option<*mut u8> {
+        if page_addr >= MAX_USER_ADDR {
+            return None;
+        }
+        let page = self.pages.get_mut(&page_addr)?;
+        let ptr = page.as_mut_ptr();
+        let slot = ((page_addr >> 12) as usize) & TLB_MASK;
+        self.tlb[slot] = TlbEntry { tag: page_addr, ptr: ptr as u64 };
+        Some(ptr)
+    }
+
     /// Fast little-endian integer read for sizes 1..=8 within one page.
     /// Returns `None` for cross-page or unmapped accesses (caller falls back
     /// to `read_bytes`, which produces the proper error).
@@ -388,9 +446,40 @@ impl GuestMemory {
         if off + size > PAGE_SIZE {
             return None;
         }
+        let slot = ((page_addr >> 12) as usize) & TLB_MASK;
+        let entry = self.tlb[slot];
+        if entry.tag == page_addr {
+            // SAFETY: single-page range verified above; page box outlives the read.
+            let v = unsafe { std::ptr::read_unaligned((entry.ptr as *const u8).add(off) as *const u64) };
+            return Some(v & mask);
+        }
         let ptr = self.cached_page_ptr(page_addr).ok()?;
         // SAFETY: single-page range verified above; page box outlives the read.
         let v = unsafe { std::ptr::read_unaligned((ptr as *const u8).add(off) as *const u64) };
+        Some(v & mask)
+    }
+
+    /// Fast little-endian integer read for sizes 1..=8 within one page,
+    /// populating the direct-mapped TLB on miss (used by the JIT slow path).
+    pub fn read_int_fill_tlb(&mut self, addr: u64, size: usize) -> Option<u64> {
+        if size == 0 || size > 8 {
+            return None;
+        }
+        let mask = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+        if self.host_access && addr >= HOST_ACCESS_MIN {
+            let v = unsafe { std::ptr::read_unaligned(addr as *const u64) };
+            return Some(v & mask);
+        }
+        if addr >= MAX_USER_ADDR {
+            return None;
+        }
+        let page_addr = addr & !(PAGE_SIZE as u64 - 1);
+        let off = (addr - page_addr) as usize;
+        if off + size > PAGE_SIZE {
+            return None;
+        }
+        let ptr = self.fill_tlb(page_addr)?;
+        let v = unsafe { std::ptr::read_unaligned(ptr.add(off) as *const u64) };
         Some(v & mask)
     }
 
@@ -415,21 +504,17 @@ impl GuestMemory {
         if off + size > PAGE_SIZE {
             return false;
         }
-        // SAFETY: `&mut self` exclusivity; cached pointer cleared by `map_zero`.
-        let ptr: *mut [u8; PAGE_SIZE] = {
-            let cached = unsafe { &*self.write_cache.get() };
-            match cached {
-                Some((cached_page, a)) if *cached_page == page_addr => *a as *mut [u8; PAGE_SIZE],
-                _ => {
-                    let Some(page) = self.pages.get_mut(&page_addr) else { return false };
-                    let ptr: *mut [u8; PAGE_SIZE] = &mut **page;
-                    unsafe { *self.write_cache.get() = Some((page_addr, ptr as usize)); }
-                    ptr
-                }
-            }
+        let slot = ((page_addr >> 12) as usize) & TLB_MASK;
+        let entry = self.tlb[slot];
+        let ptr = if entry.tag == page_addr {
+            entry.ptr as *mut u8
+        } else {
+            let Some(p) = self.fill_tlb(page_addr) else { return false };
+            p
         };
+        // SAFETY: single-page range verified above; page box owned by `self.pages`.
         unsafe {
-            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), (ptr as *mut u8).add(off), size);
+            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), ptr.add(off), size);
         }
         true
     }
