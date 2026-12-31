@@ -6408,6 +6408,9 @@ impl Runtime {
                 if crate::ndk_android17::dispatch_android17_ndk(other, cpu) {
                     return Ok(());
                 }
+                if crate::bionic_compat::dispatch_bionic_compat(other, cpu, &mut self.memory, self.errno_addr) {
+                    return Ok(());
+                }
                 self.warn_once(format!("unimplemented ARM64 import '{other}' (returns 0)"));
                 cpu.set_x(0, 0);
             }
