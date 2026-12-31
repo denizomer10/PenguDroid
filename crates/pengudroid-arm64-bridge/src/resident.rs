@@ -1718,7 +1718,9 @@ impl Runtime {
                                 let m = cpu.x(0);
                                 let cur = self.current_tid;
                                 if multicore_enabled() {
-                                    self.shared_sync.mutex_lock(m, cur);
+                                    if self.shared_sync.mutex_trylock(m, cur) != 0 {
+                                        self.set_blocked_current(BlockedState::Mutex(m));
+                                    }
                                 } else {
                                     match self.mutex_table.get(&m).copied() {
                                         None => { self.mutex_table.insert(m, (cur, 1)); }
@@ -3212,9 +3214,19 @@ impl Runtime {
                 self.guest_threads.get(target).map(|t| t.done).unwrap_or(true)
             }
             BlockedState::Sem(ptr) => self.memory.read_u32(*ptr).unwrap_or(0) > 0,
-            BlockedState::Mutex(ptr) => !self.mutex_table.contains_key(ptr),
+            BlockedState::Mutex(ptr) => {
+                if multicore_enabled() {
+                    self.shared_sync.mutex_is_free(*ptr)
+                } else {
+                    !self.mutex_table.contains_key(ptr)
+                }
+            }
             BlockedState::Cond(cond, mux) => {
-                self.cond_table.get(cond).copied().unwrap_or(0) > 0 && !self.mutex_table.contains_key(mux)
+                if multicore_enabled() {
+                    self.shared_sync.cond_has_signal(*cond) && self.shared_sync.mutex_is_free(*mux)
+                } else {
+                    self.cond_table.get(cond).copied().unwrap_or(0) > 0 && !self.mutex_table.contains_key(mux)
+                }
             }
             BlockedState::Futex(addr) => self.futex_table.get(addr).copied().unwrap_or(0) > 0,
             BlockedState::SleepUntil(deadline) => std::time::Instant::now() >= *deadline,
@@ -3312,13 +3324,22 @@ impl Runtime {
                 let _ = self.memory.write_u32(*ptr, v.saturating_sub(1));
             }
             BlockedState::Mutex(ptr) => {
-                self.mutex_table.insert(*ptr, (next_tid, 1));
+                if multicore_enabled() {
+                    let _ = self.shared_sync.mutex_trylock(*ptr, next_tid);
+                } else {
+                    self.mutex_table.insert(*ptr, (next_tid, 1));
+                }
             }
             BlockedState::Cond(cond, mux) => {
-                if let Some(c) = self.cond_table.get_mut(cond) {
-                    *c = c.saturating_sub(1);
+                if multicore_enabled() {
+                    self.shared_sync.cond_take_signal(*cond);
+                    let _ = self.shared_sync.mutex_trylock(*mux, next_tid);
+                } else {
+                    if let Some(c) = self.cond_table.get_mut(cond) {
+                        *c = c.saturating_sub(1);
+                    }
+                    self.mutex_table.insert(*mux, (next_tid, 1));
                 }
-                self.mutex_table.insert(*mux, (next_tid, 1));
             }
             BlockedState::Futex(addr) => {
                 if let Some(c) = self.futex_table.get_mut(addr) {
@@ -3367,7 +3388,10 @@ impl Runtime {
                 ((stack_base + stack_size) & !0xF, tls)
             }
         };
-        if multicore_enabled() && (0x1_2000_0000..0x1_6000_0000).contains(&entry) {
+        // Spawn real host OS threads for pure-compute background workers (libfmodstudio).
+        // libfmod AudioDeviceAndroid threads (0x1_2000_0000..) call Java AudioTrack JNI
+        // and stay on the main JNI thread until cross-thread JNI marshaling is added.
+        if multicore_enabled() && (0x1_4000_0000..0x1_6000_0000).contains(&entry) {
             let mut ranges = Vec::new();
             for m in &self.modules {
                 if m.unloaded { continue; }
@@ -3729,7 +3753,9 @@ impl Runtime {
                 let m = gpr[0];
                 let cur = self.current_tid;
                 if multicore_enabled() {
-                    self.shared_sync.mutex_lock(m, cur);
+                    if self.shared_sync.mutex_trylock(m, cur) != 0 {
+                        self.set_blocked_current(BlockedState::Mutex(m));
+                    }
                     cpu.set_x(0, 0);
                 } else {
                     match self.mutex_table.get(&m).copied() {
@@ -3807,18 +3833,6 @@ impl Runtime {
             }
             "sem_wait" => {
                 let ptr = arg(0, cpu);
-                if multicore_enabled() {
-                    loop {
-                        let v = self.memory.read_u32(ptr).unwrap_or(0);
-                        if v > 0 {
-                            let _ = self.memory.write_u32(ptr, v - 1);
-                            cpu.set_x(0, 0);
-                            break;
-                        }
-                        let _ = self.shared_sync.futex_wait(ptr, Some(std::time::Duration::from_millis(20)));
-                    }
-                    return Ok(());
-                }
                 let v = self.memory.read_u32(ptr).unwrap_or(0);
                 if v > 0 {
                     let _ = self.memory.write_u32(ptr, v - 1);
@@ -6714,8 +6728,9 @@ impl Runtime {
                 let cond = gpr[0];
                 let mux = gpr[1];
                 if multicore_enabled() {
-                    let rc = self.shared_sync.cond_wait(cond, mux, self.current_tid, Some(std::time::Duration::from_millis(50)));
-                    cpu.set_x(0, rc);
+                    self.shared_sync.mutex_unlock(mux, self.current_tid);
+                    self.set_blocked_current(BlockedState::Cond(cond, mux));
+                    cpu.set_x(0, 0);
                     return Ok(());
                 }
                 if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {

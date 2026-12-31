@@ -418,6 +418,24 @@ impl SharedSync {
         }
     }
 
+    /// Check whether a guest mutex is currently unlocked (non-blocking).
+    pub fn mutex_is_free(&self, addr: u64) -> bool {
+        !self.mutexes.lock().unwrap().contains_key(&addr)
+    }
+
+    /// Non-blocking check for pending condvar signal count.
+    pub fn cond_has_signal(&self, cond: u64) -> bool {
+        self.conds.lock().unwrap().get(&cond).copied().unwrap_or(0) > 0
+    }
+
+    /// Consume one pending condvar signal if available.
+    pub fn cond_take_signal(&self, cond: u64) {
+        let mut map = self.conds.lock().unwrap();
+        if let Some(c) = map.get_mut(&cond) {
+            *c = c.saturating_sub(1);
+        }
+    }
+
     /// Non-blocking trylock. Returns `0` on success, `EBUSY` (16) if held by another thread.
     pub fn mutex_trylock(&self, addr: u64, tid: u64) -> u64 {
         let mut map = self.mutexes.lock().unwrap();
