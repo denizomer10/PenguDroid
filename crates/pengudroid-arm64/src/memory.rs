@@ -476,11 +476,17 @@ impl GuestMemory {
         let page_addr = addr & !(PAGE_SIZE as u64 - 1);
         let off = (addr - page_addr) as usize;
         if off + size > PAGE_SIZE {
-            return None;
+            let mut buf = [0u8; 8];
+            self.read_bytes(addr, &mut buf[..size]).ok()?;
+            return Some(u64::from_le_bytes(buf) & mask);
         }
         let ptr = self.fill_tlb(page_addr)?;
-        let v = unsafe { std::ptr::read_unaligned(ptr.add(off) as *const u64) };
-        Some(v & mask)
+        let mut buf = [0u8; 8];
+        // SAFETY: single-page range verified above; page box owned by `self.pages`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.add(off), buf.as_mut_ptr(), size);
+        }
+        Some(u64::from_le_bytes(buf))
     }
 
     /// Fast little-endian integer write for sizes 1..=8 within one page.
@@ -502,7 +508,7 @@ impl GuestMemory {
         let page_addr = addr & !(PAGE_SIZE as u64 - 1);
         let off = (addr - page_addr) as usize;
         if off + size > PAGE_SIZE {
-            return false;
+            return self.write_bytes(addr, &val.to_le_bytes()[..size]).is_ok();
         }
         let slot = ((page_addr >> 12) as usize) & TLB_MASK;
         let entry = self.tlb[slot];

@@ -1670,6 +1670,43 @@ impl Runtime {
                             extra = format!(" (import data symbol '{}')", self.import_names[idx]);
                         }
                     }
+                    let mut bt = Vec::new();
+                    let mut fp = cpu.x(29);
+                    for _ in 0..12 {
+                        if fp < 0x10000 { break; }
+                        let next_fp = self.memory.read_u64(fp).unwrap_or(0);
+                        let ret_pc = self.memory.read_u64(fp + 8).unwrap_or(0);
+                        if ret_pc == 0 { break; }
+                        bt.push(format!("0x{ret_pc:x}"));
+                        if next_fp <= fp || next_fp - fp > 0x10_0000 { break; }
+                        fp = next_fp;
+                    }
+                    eprintln!(
+                        "[arm64-fault] x0=0x{:x} x1=0x{:x} x2=0x{:x} x8=0x{:x} x9=0x{:x} x19=0x{:x} x20=0x{:x} sp=0x{:x} lr=0x{:x} bt={:?}",
+                        cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(8), cpu.x(9), cpu.x(19), cpu.x(20), cpu.sp, cpu.x(30), bt
+                    );
+                    if cpu.x(20) > 0x10000 {
+                        let d = self.memory.read_u64(cpu.x(20)).unwrap_or(0);
+                        let sz = self.memory.read_u32(cpu.x(20) + 8).unwrap_or(0);
+                        let pos = self.memory.read_u32(cpu.x(20) + 12).unwrap_or(0);
+                        eprintln!("[arm64-fault] reader@x20 data=0x{d:x} size={sz} pos={pos}");
+                    }
+                    if cpu.x(19) > 0x10000 {
+                        let mut words = Vec::new();
+                        for off in (0..0x40u64).step_by(8) {
+                            let v = self.memory.read_u64(cpu.x(19) + off).unwrap_or(0);
+                            words.push(format!("+{off:x}=0x{v:x}"));
+                        }
+                        eprintln!("[arm64-fault] obj@x19 {}", words.join(" "));
+                        let name_ptr = self.memory.read_u64(cpu.x(19) + 0x18).unwrap_or(0);
+                        if name_ptr > 0x10000 {
+                            eprintln!("[arm64-fault] obj@x19+0x18 str={:?}", self.read_guest_cstr(name_ptr, 80));
+                        }
+                        let name_ptr2 = self.memory.read_u64(cpu.x(19) + 0x10).unwrap_or(0);
+                        if name_ptr2 > 0x10000 {
+                            eprintln!("[arm64-fault] obj@x19+0x10 str={:?}", self.read_guest_cstr(name_ptr2, 80));
+                        }
+                    }
                     return Err(format!("{fault}{extra}"));
                 }
             }
