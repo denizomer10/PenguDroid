@@ -3979,11 +3979,20 @@ impl Runtime {
                 cpu.set_v_s(0, r.to_bits());
             }
             "clock_gettime" => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let _ = self.memory.write_u64(arg(1, cpu), now.as_secs());
-                let _ = self.memory.write_u64(arg(1, cpu) + 8, now.subsec_nanos() as u64);
+                let clk_id = arg(0, cpu) as i32;
+                let tp = arg(1, cpu);
+                let dur = if clk_id == 0 {
+                    // CLOCK_REALTIME
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                } else {
+                    // CLOCK_MONOTONIC / CLOCK_BOOTTIME / thread/process clocks
+                    static MONO_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                    MONO_START.get_or_init(std::time::Instant::now).elapsed()
+                };
+                let _ = self.memory.write_u64(tp, dur.as_secs());
+                let _ = self.memory.write_u64(tp + 8, dur.subsec_nanos() as u64);
                 cpu.set_x(0, 0);
             }
             "gettimeofday" => {
@@ -5965,10 +5974,18 @@ impl Runtime {
             }
             "pthread_cond_signal" => {
                 let cond = gpr[0];
-                if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
-                    eprintln!("[exit-trace] cond_signal tid={} cond=0x{cond:x} count_before={}", self.current_tid, self.cond_table.get(&cond).copied().unwrap_or(0));
+                let mut waiters = 0u64;
+                for t in self.guest_threads.values() {
+                    if matches!(t.blocked, BlockedState::Cond(c, _) if c == cond) { waiters += 1; }
                 }
-                *self.cond_table.entry(cond).or_insert(0) += 1;
+                if matches!(self.main_blocked, BlockedState::Cond(c, _) if c == cond) { waiters += 1; }
+                if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
+                    eprintln!("[exit-trace] cond_signal tid={} cond=0x{cond:x} waiters={waiters} count_before={}", self.current_tid, self.cond_table.get(&cond).copied().unwrap_or(0));
+                }
+                // Match bionic pthread_cond.cpp: if no thread is waiting, do not bank a wakeup.
+                if waiters > 0 {
+                    *self.cond_table.entry(cond).or_insert(0) += 1;
+                }
                 cpu.set_x(0, 0);
             }
             "pthread_cond_broadcast" => {
@@ -5978,7 +5995,10 @@ impl Runtime {
                     if matches!(t.blocked, BlockedState::Cond(c, _) if c == cond) { waiters += 1; }
                 }
                 if matches!(self.main_blocked, BlockedState::Cond(c, _) if c == cond) { waiters += 1; }
-                *self.cond_table.entry(cond).or_insert(0) += waiters.max(1);
+                // Match bionic pthread_cond.cpp: only pulse currently waiting threads.
+                if waiters > 0 {
+                    *self.cond_table.entry(cond).or_insert(0) += waiters;
+                }
                 cpu.set_x(0, 0);
             }
             other => {
