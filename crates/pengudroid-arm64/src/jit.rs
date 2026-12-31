@@ -1162,6 +1162,83 @@ impl Emitter {
             self.store_xmm0_v(rd, is64);
             return Ok(None);
         }
+        // AdvSIMD FMUL (vector, by element, f32): FMUL Vd.{2S,4S}, Vn.{2S,4S}, Vm.S[idx]
+        if (instr & 0xBFC0_F400) == 0x0F80_9000 {
+            let q = ((instr >> 30) & 1) != 0;
+            let l = (instr >> 21) & 1;
+            let rm = (instr >> 16) & 31;
+            let h = (instr >> 11) & 1;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            let idx = ((h << 1) | l) as u8;
+            // movups xmm0, [r15 + V_OFF + rn*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            // movups xmm1, [r15 + V_OFF + rm*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x8F]);
+            self.i32(V_OFF + (rm as i32) * 16);
+            // shufps xmm1, xmm1, broadcast(idx)
+            self.bytes(&[0x0F, 0xC6, 0xC9, idx * 0x55]);
+            // mulps xmm0, xmm1
+            self.bytes(&[0x0F, 0x59, 0xC1]);
+            if !q {
+                // movq xmm0, xmm0 (zero upper 64 bits)
+                self.bytes(&[0xF3, 0x0F, 0x7E, 0xC0]);
+            }
+            // movups [r15 + V_OFF + rd*16], xmm0
+            self.bytes(&[0x41, 0x0F, 0x11, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            return Ok(None);
+        }
+        // AdvSIMD REV64 (vector, 32-bit elements): REV64 Vd.{2S,4S}, Vn.{2S,4S}
+        if (instr & 0xBFFF_FC00) == 0x0EA0_0800 {
+            let q = ((instr >> 30) & 1) != 0;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // movups xmm0, [r15 + V_OFF + rn*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            // shufps xmm0, xmm0, 0xB1 (swap [0<->1], [2<->3])
+            self.bytes(&[0x0F, 0xC6, 0xC0, 0xB1]);
+            if !q {
+                self.bytes(&[0xF3, 0x0F, 0x7E, 0xC0]);
+            }
+            // movups [r15 + V_OFF + rd*16], xmm0
+            self.bytes(&[0x41, 0x0F, 0x11, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            return Ok(None);
+        }
+        // AdvSIMD FADD/FSUB/FMUL (vector, three same, f32 2S/4S)
+        let vec_fp_op = if (instr & 0xBFE0_FC00) == 0x0E20_D400 {
+            Some(0x58u8) // addps
+        } else if (instr & 0xBFE0_FC00) == 0x0EA0_D400 {
+            Some(0x5Cu8) // subps
+        } else if (instr & 0xBFE0_FC00) == 0x2E20_DC00 {
+            Some(0x59u8) // mulps
+        } else {
+            None
+        };
+        if let Some(sse_op) = vec_fp_op {
+            let q = ((instr >> 30) & 1) != 0;
+            let rm = (instr >> 16) & 31;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // movups xmm0, [r15 + V_OFF + rn*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            // movups xmm1, [r15 + V_OFF + rm*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x8F]);
+            self.i32(V_OFF + (rm as i32) * 16);
+            // addps/subps/mulps xmm0, xmm1
+            self.bytes(&[0x0F, sse_op, 0xC1]);
+            if !q {
+                self.bytes(&[0xF3, 0x0F, 0x7E, 0xC0]);
+            }
+            // movups [r15 + V_OFF + rd*16], xmm0
+            self.bytes(&[0x41, 0x0F, 0x11, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            return Ok(None);
+        }
         Err(())
     }
 }
@@ -1533,6 +1610,51 @@ mod tests {
         assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
         assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
         assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_advsimd_fmod_ops() {
+        let base = 0x80000u64;
+        let program: [u32; 6] = [
+            0x0F80_9020, // fmul  v0.2s, v1.2s, v0.s[0]
+            0x0EA0_0800, // rev64 v0.2s, v0.2s
+            0x4F82_9062, // fmul  v2.4s, v3.4s, v2.s[0]
+            0x4E23_D444, // fadd  v4.4s, v2.4s, v3.4s
+            0x4EA1_D485, // fsub  v5.4s, v4.4s, v1.4s
+            0x2E22_DC06, // fmul  v6.2s, v0.2s, v2.2s
+        ];
+        let mut mem = GuestMemory::new();
+        mem.map_zero(base, 0x1000).unwrap();
+        for (i, ins) in program.iter().enumerate() {
+            mem.write_u32(base + (i as u64) * 4, *ins).unwrap();
+        }
+        let pack = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+            (a.to_bits() as u128)
+                | ((b.to_bits() as u128) << 32)
+                | ((c.to_bits() as u128) << 64)
+                | ((d.to_bits() as u128) << 96)
+        };
+        let setup = |c: &mut Cpu| {
+            c.pc = base;
+            c.set_v_q(0, pack(2.0, -3.5, 99.0, -12.0));
+            c.set_v_q(1, pack(1.25, 4.0, 0.5, -2.0));
+            c.set_v_q(2, pack(0.5, 1.0, 2.0, 3.0));
+            c.set_v_q(3, pack(3.0, -4.0, 5.0, -6.0));
+        };
+        let mut ci = Cpu::new();
+        let mut cj = Cpu::new();
+        setup(&mut ci);
+        setup(&mut cj);
+        let mut hooks = NoHooks;
+        for _ in 0..program.len() {
+            step(&mut ci, &mut mem, &mut hooks).unwrap();
+        }
+        let mut jit = JitCache::new();
+        assert_eq!(jit.try_run(&mut cj, &mut mem), program.len() as u64);
+        assert_eq!(cj.pc, ci.pc);
+        for r in 0..=6 {
+            assert_eq!(cj.get_v_q(r), ci.get_v_q(r), "v{r} mismatch");
+        }
     }
 
     #[test]
