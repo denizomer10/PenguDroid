@@ -1281,6 +1281,32 @@ impl Runtime {
             eprintln!("[gl-trace] {name} sig={} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x}",
                 String::from_utf8_lossy(sig), cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3));
         }
+        if name == "eglSwapBuffers" {
+            static TRACE_SWAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static SWAP_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if *TRACE_SWAP.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_SWAP_STACK").is_some()) {
+                let n = SWAP_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if matches!(n, 1 | 25 | 50 | 51 | 60 | 100 | 200 | 500 | 1000) {
+                    let mut chain: Vec<String> = Vec::new();
+                    for i in 0..96u64 {
+                        if let Ok(v) = self.memory.read_u64(cpu.sp + i * 8) {
+                            if (0x180000000..0x180d8e5b0).contains(&v) {
+                                chain.push(format!("0x{:x}", v - 0x180000000));
+                                if chain.len() >= 10 { break; }
+                            }
+                        }
+                    }
+                    eprintln!("[swap-xray] #{n} tid={} lr=0x{:x} main_chain={chain:?}", self.current_tid, cpu.x(30));
+                    let mut tids: Vec<u64> = self.guest_threads.keys().copied().collect();
+                    tids.sort_unstable();
+                    for tid in tids {
+                        if let Some(t) = self.guest_threads.get(&tid) {
+                            eprintln!("  [swap-xray] tid={tid} pc=0x{:x} done={} blocked={:?}", t.cpu.pc, t.done, t.blocked);
+                        }
+                    }
+                }
+            }
+        }
         if let Some((ret, fp)) = self.call_gl_marshalled(name, target, cpu, sig) {
             cpu.set_x(0, ret);
             cpu.set_v_q(0, fp);
@@ -4988,7 +5014,16 @@ impl Runtime {
                 cpu.set_x(0, pos);
             }
 
-            "ALooper_prepare" | "ALooper_pollOnce" | "ALooper_wake" | "ASensorManager_getInstance" | "ASensorManager_createEventQueue" | "ASensorManager_destroyEventQueue" | "ASensorManager_getSensorList" | "ASensor_getMinDelay" | "ASensor_getName" | "ASensor_getType" | "ASensorEventQueue_enableSensor" | "ASensorEventQueue_disableSensor" | "ASensorEventQueue_getEvents" | "ASensorEventQueue_setEventRate" => {
+            "ALooper_prepare" => {
+                // Match Android's Looper::prepare: return a non-null per-thread looper handle.
+                let looper = 0x0A10_0000u64 | (self.current_tid & 0xFFFF);
+                cpu.set_x(0, looper);
+            }
+            "ALooper_pollOnce" => {
+                // ALOOPER_POLL_TIMEOUT (-3): no pending fd/event callbacks.
+                cpu.set_x(0, (-3i64) as u64);
+            }
+            "ALooper_wake" | "ASensorManager_getInstance" | "ASensorManager_createEventQueue" | "ASensorManager_destroyEventQueue" | "ASensorManager_getSensorList" | "ASensor_getMinDelay" | "ASensor_getName" | "ASensor_getType" | "ASensorEventQueue_enableSensor" | "ASensorEventQueue_disableSensor" | "ASensorEventQueue_getEvents" | "ASensorEventQueue_setEventRate" => {
                 cpu.set_x(0, 0);
             }
             "vsscanf" | "__isoc99_vsscanf" | "sscanf" | "__isoc99_sscanf" => {
