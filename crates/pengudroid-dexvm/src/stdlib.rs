@@ -144,7 +144,7 @@ pub fn builtin_superclass(class_name: &str) -> Option<&'static str> {
         "Landroid/app/Activity;" | "Landroid/app/NativeActivity;" => Some("Landroid/view/ContextThemeWrapper;"),
         "Landroid/view/ContextThemeWrapper;" => Some("Landroid/content/ContextWrapper;"),
         "Landroid/content/ContextWrapper;" | "Landroid/app/Application;" => Some("Landroid/content/Context;"),
-        "Landroid/widget/FrameLayout;" => Some("Landroid/view/ViewGroup;"),
+        "Landroid/widget/FrameLayout;" | "Landroid/widget/RelativeLayout;" => Some("Landroid/view/ViewGroup;"),
         "Landroid/view/ViewGroup;" | "Landroid/view/SurfaceView;" => Some("Landroid/view/View;"),
         "Ljava/lang/Byte;" | "Ljava/lang/Short;" | "Ljava/lang/Integer;" | "Ljava/lang/Long;" | "Ljava/lang/Float;" | "Ljava/lang/Double;" => Some("Ljava/lang/Number;"),
         "Ljava/lang/Number;" | "Ljava/lang/Boolean;" | "Ljava/lang/Character;" => Some("Ljava/lang/Object;"),
@@ -2972,7 +2972,7 @@ pub fn try_invoke_builtin(
             let lp = heap.new_instance("Landroid/view/WindowManager$LayoutParams;");
             Ok(BuiltinResult::Handled(Value::Ref(Some(lp))))
         }
-        ("Landroid/view/View;", "setOnSystemUiVisibilityChangeListener") => {
+        ("Landroid/view/View;", "setOnSystemUiVisibilityChangeListener" | "setOnKeyListener" | "setOnTouchListener" | "setOnGenericMotionListener" | "setPointerIcon") => {
             Ok(BuiltinResult::Handled(Value::Void))
         }
         ("Landroid/hardware/display/DisplayManager;", "registerDisplayListener" | "unregisterDisplayListener") => {
@@ -5004,6 +5004,30 @@ pub fn try_invoke_builtin(
             Ok(BuiltinResult::Handled(Value::Ref(Some(set))))
         }
         ("Landroid/view/Window;", "setDecorFitsSystemWindows") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/view/ScaleGestureDetector;", "<init>") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/view/Window;", "getInsetsController") => {
+            let ic = heap.new_instance("Landroid/view/WindowInsetsController;");
+            Ok(BuiltinResult::Handled(Value::Ref(Some(ic))))
+        }
+        ("Landroid/view/WindowInsets$Type;", "statusBars") => Ok(BuiltinResult::Handled(Value::Int(1))),
+        ("Landroid/view/WindowInsets$Type;", "navigationBars") => Ok(BuiltinResult::Handled(Value::Int(2))),
+        ("Landroid/view/WindowInsetsController;", "hide" | "show" | "setSystemBarsBehavior") => {
+            Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Landroid/view/ViewGroup;", "addView") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/view/PointerIcon;", "getSystemIcon" | "create") => {
+            let icon = heap.new_instance("Landroid/view/PointerIcon;");
+            Ok(BuiltinResult::Handled(Value::Ref(Some(icon))))
+        }
+        ("Landroid/graphics/Bitmap;", "createBitmap") => {
+            let bmp = heap.new_instance("Landroid/graphics/Bitmap;");
+            Ok(BuiltinResult::Handled(Value::Ref(Some(bmp))))
+        }
+        ("Landroid/os/AsyncTask;", "<init>") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/os/AsyncTask;", "executeOnExecutor" | "execute") => {
+            let this = args.first().cloned().unwrap_or(Value::Ref(None));
+            Ok(BuiltinResult::Handled(this))
+        }
         ("Landroid/view/View;", "getRootView") => {
             let this = args.first().cloned().unwrap_or(Value::Ref(None));
             Ok(BuiltinResult::Handled(this))
