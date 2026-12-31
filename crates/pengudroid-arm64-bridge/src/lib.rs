@@ -8,6 +8,7 @@
 #![allow(non_snake_case)]
 
 pub mod trampoline;
+pub mod multicore;
 mod bionic_compat;
 mod ndk_android17;
 #[cfg(target_arch = "x86_64")]
