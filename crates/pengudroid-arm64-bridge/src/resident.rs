@@ -1359,6 +1359,10 @@ impl Runtime {
         let mut inst_cache = InstCache::new();
         let mut jit_cache = JitCache::new();
         let jit_enabled = use_jit();
+        let jit_stats = std::env::var_os("PENGUDROID_ARM64_JIT_STATS").is_some();
+        let mut jit_misses: u64 = 0;
+        let mut jit_insns: u64 = 0;
+        let mut interp_insns: u64 = 0;
         let mut prof_step_ns: u64 = 0;
         let mut prof_start = std::time::Instant::now();
         let mut steps_until_progress: u32 = 200_000;
@@ -1458,6 +1462,12 @@ impl Runtime {
             steps_until_progress -= 1;
             if steps_until_progress == 0 {
                 steps_until_progress = 200_000;
+                if jit_stats {
+                    eprintln!(
+                        "[jit-stats] tid={} pc=0x{:x} x13=0x{:x} compiled={} exec={} misses={} jit_insns={} interp_insns={}",
+                        self.current_tid, cpu.pc, cpu.x(13), jit_cache.compiled_blocks, jit_cache.executed_blocks, jit_misses, jit_insns, interp_insns
+                    );
+                }
                 if trace_progress {
                     let wall_ns = prof_start.elapsed().as_nanos() as u64;
                     eprintln!("[pengudroid-arm64] progress thread={:?} steps={step_index} pc=0x{:x} sp=0x{:x} lr=0x{:x} prof_step={:.1}%", std::thread::current().name(), cpu.pc, cpu.sp, cpu.x(30), if wall_ns > 0 { prof_step_ns as f64 * 100.0 / wall_ns as f64 } else { 0.0 });
@@ -1494,13 +1504,16 @@ impl Runtime {
                         if jit_enabled {
                             let n = jit_cache.try_run(&mut cpu, &mut self.memory);
                             if n > 0 {
+                                jit_insns += n;
                                 ran += n;
                                 if cpu.pc < lo || cpu.pc >= hi {
                                     break;
                                 }
                                 continue;
                             }
+                            jit_misses += 1;
                         }
+                        interp_insns += 1;
                         let r = inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks);
                         if !matches!(r, Ok(Step::Continue)) || cpu.pc < lo || cpu.pc >= hi {
                             step_result = r;

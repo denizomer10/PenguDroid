@@ -12,10 +12,10 @@ use crate::memory::{GuestMemory, TLB_MASK};
 /// Signature of a compiled ARM64 basic block: `(cpu: *mut Cpu, mem: *mut GuestMemory) -> next_pc`.
 pub type BlockFn = extern "C" fn(*mut Cpu, *mut GuestMemory) -> u64;
 
-const L1_SIZE: usize = 4096;
+const L1_SIZE: usize = 65536;
 const L1_MASK: usize = L1_SIZE - 1;
 const MAX_BLOCK_INSNS: usize = 48;
-const CODE_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB executable slab
+const CODE_BUF_SIZE: usize = 64 * 1024 * 1024; // 64 MiB executable slab (auto-flushed on full)
 
 const REGS_OFF: i32 = std::mem::offset_of!(Cpu, regs) as i32;
 const SP_OFF: i32 = std::mem::offset_of!(Cpu, sp) as i32;
@@ -95,6 +95,10 @@ impl CodeBuf {
             self.pos = end;
             Some(core::mem::transmute::<*const u8, BlockFn>(self.ptr.add(start)))
         }
+    }
+
+    fn reset(&mut self) {
+        self.pos = 0;
     }
 }
 
@@ -1101,7 +1105,20 @@ impl JitCache {
         } else {
             em.emit_ret_pc(exit_pc);
         }
-        let func = code.emit_slice(&em.buf)?;
+        let func = match code.emit_slice(&em.buf) {
+            Some(f) => f,
+            None => {
+                // Flush the executable slab and L1 table (no live JIT frames on stack).
+                code.reset();
+                let f = code.emit_slice(&em.buf)?;
+                for e in self.l1.iter_mut() {
+                    e.pc = u64::MAX;
+                    e.func = None;
+                    e.insns = 0;
+                }
+                f
+            }
+        };
         self.compiled_blocks += 1;
         Some((func, count as u64))
     }
