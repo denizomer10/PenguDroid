@@ -3600,48 +3600,100 @@ impl Runtime {
             "__errno" => cpu.set_x(0, self.errno_addr),
             "memcpy" | "memmove" | "__memcpy_chk" | "__memmove_chk" => {
                 let (dst, src, len) = (arg(0, cpu), arg(1, cpu), arg(2, cpu) as usize);
-                if let Ok(bytes) = self.memory.read_slice(src, len) {
+                if len <= 256 {
+                    let mut buf = [0u8; 256];
+                    if self.memory.read_bytes(src, &mut buf[..len]).is_ok() {
+                        let _ = self.memory.write_bytes(dst, &buf[..len]);
+                    }
+                } else if let Ok(bytes) = self.memory.read_slice(src, len) {
                     let _ = self.memory.write_bytes(dst, &bytes);
                 }
                 cpu.set_x(0, dst);
             }
             "memset" | "__memset_chk" => {
-                let (dst, val, len) = (arg(0, cpu), arg(1, cpu) as u8, arg(2, cpu) as usize);
-                let bytes = vec![val; len];
-                let _ = self.memory.write_bytes(dst, &bytes);
+                let (dst, val, mut len) = (arg(0, cpu), arg(1, cpu) as u8, arg(2, cpu) as usize);
+                let chunk = [val; 4096];
+                let mut off = 0u64;
+                while len > 0 {
+                    let n = len.min(chunk.len());
+                    let _ = self.memory.write_bytes(dst.wrapping_add(off), &chunk[..n]);
+                    off += n as u64;
+                    len -= n;
+                }
                 cpu.set_x(0, dst);
             }
             "memcmp" => {
                 let (a, b, len) = (arg(0, cpu), arg(1, cpu), arg(2, cpu) as usize);
-                let ba = self.memory.read_slice(a, len).unwrap_or_default();
-                let bb = self.memory.read_slice(b, len).unwrap_or_default();
-                let r = ba.iter().zip(bb.iter()).find(|(x, y)| x != y).map(|(x, y)| *x as i32 - *y as i32).unwrap_or(if ba.len() == bb.len() {0} else {ba.len() as i32 - bb.len() as i32});
+                let mut r = 0i32;
+                for i in 0..len as u64 {
+                    let ba = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
+                    let bb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
+                    if ba != bb {
+                        r = ba as i32 - bb as i32;
+                        break;
+                    }
+                }
                 cpu.set_x(0, r as i64 as u64);
             }
             "memchr" => {
                 let (ptr, byte, len) = (arg(0, cpu), arg(1, cpu) as u8, arg(2, cpu) as usize);
-                let bytes = self.memory.read_slice(ptr, len).unwrap_or_default();
-                let r = bytes.iter().position(|b| *b == byte).map(|i| ptr + i as u64).unwrap_or(0);
+                let mut r = 0u64;
+                for i in 0..len as u64 {
+                    let Ok(b) = self.memory.read_u8(ptr.wrapping_add(i)) else { break; };
+                    if b == byte { r = ptr.wrapping_add(i); break; }
+                }
                 cpu.set_x(0, r);
             }
             "strlen" => {
-                let s = self.read_guest_cstr(arg(0, cpu), 1 << 20);
-                cpu.set_x(0, s.len() as u64);
+                let ptr = arg(0, cpu);
+                let mut len = 0u64;
+                while len < (1 << 20) {
+                    match self.memory.read_u8(ptr.wrapping_add(len)) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => len += 1,
+                    }
+                }
+                cpu.set_x(0, len);
             }
             "strnlen" => {
-                let s = self.read_guest_cstr(arg(0, cpu), arg(1, cpu) as usize);
-                cpu.set_x(0, s.len() as u64);
+                let ptr = arg(0, cpu);
+                let max = arg(1, cpu);
+                let mut len = 0u64;
+                while len < max {
+                    match self.memory.read_u8(ptr.wrapping_add(len)) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => len += 1,
+                    }
+                }
+                cpu.set_x(0, len);
             }
             "strcmp" => {
-                let a = self.read_guest_cstr(arg(0, cpu), 1 << 16);
-                let b = self.read_guest_cstr(arg(1, cpu), 1 << 16);
-                cpu.set_x(0, a.cmp(&b) as i64 as u64);
+                let (a, b) = (arg(0, cpu), arg(1, cpu));
+                let mut r = 0i32;
+                for i in 0u64..(1 << 16) {
+                    let ca = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
+                    let cb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
+                    if ca != cb {
+                        r = ca as i32 - cb as i32;
+                        break;
+                    }
+                    if ca == 0 { break; }
+                }
+                cpu.set_x(0, r as i64 as u64);
             }
             "strncmp" => {
-                let n = arg(2, cpu) as usize;
-                let a = self.read_guest_cstr(arg(0, cpu), n);
-                let b = self.read_guest_cstr(arg(1, cpu), n);
-                cpu.set_x(0, a.cmp(&b) as i64 as u64);
+                let (a, b, n) = (arg(0, cpu), arg(1, cpu), arg(2, cpu));
+                let mut r = 0i32;
+                for i in 0..n {
+                    let ca = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
+                    let cb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
+                    if ca != cb {
+                        r = ca as i32 - cb as i32;
+                        break;
+                    }
+                    if ca == 0 { break; }
+                }
+                cpu.set_x(0, r as i64 as u64);
             }
 
             "__stpcpy_chk" | "stpcpy" => {
