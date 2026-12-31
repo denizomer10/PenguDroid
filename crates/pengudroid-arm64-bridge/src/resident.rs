@@ -53,6 +53,11 @@ fn trace_gl() -> bool {
 }
 
 #[inline]
+fn trace_tick() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_TICK").is_some())
+}
+
 fn use_jit() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_JIT").is_some())
@@ -1385,6 +1390,7 @@ impl Runtime {
         let mut inst_cache = InstCache::new();
         let mut jit_cache = JitCache::new();
         let jit_enabled = use_jit();
+        let trace_tick = trace_tick();
         let jit_stats = std::env::var_os("PENGUDROID_ARM64_JIT_STATS").is_some();
         let mut jit_misses: u64 = 0;
         let mut jit_insns: u64 = 0;
@@ -1485,6 +1491,31 @@ impl Runtime {
                     eprintln!("[exit-trace] loop-bottom w28={}", cpu.x(28));
                 }
             }
+            if trace_tick {
+                static TICK_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static DRAW_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if cpu.pc == 0x1807c_713c {
+                    let n = TICK_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 5 || (50..=55).contains(&n) || matches!(n, 100 | 200 | 500) {
+                        let s0 = f32::from_bits(cpu.get_v_s(0));
+                        let s1 = f32::from_bits(cpu.get_v_s(1));
+                        eprintln!("[tick-trace] frame={n} dt_s0={s0:.6} dt_s1={s1:.6}");
+                    }
+                } else if cpu.pc == 0x1809a_a1a4 {
+                    let n = TICK_CNT.load(std::sync::atomic::Ordering::Relaxed);
+                    if n == 50 || n == 100 {
+                        let target = cpu.x(8);
+                        eprintln!("[tick-trace] f={n} TICK obj=0x{:x} fn=0x{:x} (off=0x{:x})", cpu.x(0), target, target.saturating_sub(0x180000000));
+                    }
+                } else if cpu.pc == 0x1809b_1608 {
+                    let n = DRAW_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let f = TICK_CNT.load(std::sync::atomic::Ordering::Relaxed);
+                    if f == 50 || f == 100 || n <= 12 {
+                        let target = cpu.x(8);
+                        eprintln!("[tick-trace] f={f} DRAW #{n} obj=0x{:x} fn=0x{:x} (off=0x{:x})", cpu.x(0), target, target.saturating_sub(0x180000000));
+                    }
+                }
+            }
             steps_until_progress -= 1;
             if steps_until_progress == 0 {
                 steps_until_progress = 200_000;
@@ -1512,7 +1543,7 @@ impl Runtime {
                 let r = step(&mut cpu, &mut self.memory, &mut hooks);
                 prof_step_ns += (t0.elapsed().as_nanos() as u64) * 1024;
                 r
-            } else if jit_enabled && !trace_exit && !trace_progress && jit_cache.try_run(&mut cpu, &mut self.memory) > 0 {
+            } else if jit_enabled && !trace_exit && !trace_progress && !trace_tick && jit_cache.try_run(&mut cpu, &mut self.memory) > 0 {
                 Ok(Step::Continue)
             } else {
                 inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks)
@@ -1520,7 +1551,7 @@ impl Runtime {
             // Fast inner burst loop: while executing straight inside the cached
             // guest code segment with no tracing/profiling active, hoist all
             // scheduler, SENTINEL, stub, and range checks out of the hot loop.
-            if !trace_exit && !trace_progress && !profiling && !self.guest_ranges_dirty {
+            if !trace_exit && !trace_progress && !trace_tick && !profiling && !self.guest_ranges_dirty {
                 let lo = self.last_guest_lo;
                 let hi = self.last_guest_hi;
                 if matches!(step_result, Ok(Step::Continue)) && cpu.pc >= lo && cpu.pc < hi && self.scheduling_active && self.nested_depth == 0 && !self.yield_requested {
