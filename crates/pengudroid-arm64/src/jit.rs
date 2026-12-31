@@ -9,17 +9,31 @@
 use crate::cpu::Cpu;
 use crate::memory::GuestMemory;
 
-/// Signature of a compiled ARM64 basic block: `(cpu: *mut Cpu) -> next_pc`.
-pub type BlockFn = extern "C" fn(*mut Cpu) -> u64;
+/// Signature of a compiled ARM64 basic block: `(cpu: *mut Cpu, mem: *mut GuestMemory) -> next_pc`.
+pub type BlockFn = extern "C" fn(*mut Cpu, *mut GuestMemory) -> u64;
 
 const L1_SIZE: usize = 4096;
 const L1_MASK: usize = L1_SIZE - 1;
-const MAX_BLOCK_INSNS: usize = 32;
-const CODE_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB executable slab
+const MAX_BLOCK_INSNS: usize = 48;
+const CODE_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB executable slab
 
 const REGS_OFF: i32 = std::mem::offset_of!(Cpu, regs) as i32;
 const SP_OFF: i32 = std::mem::offset_of!(Cpu, sp) as i32;
 const V_OFF: i32 = std::mem::offset_of!(Cpu, v) as i32;
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "C" fn jit_mem_read(mem: *mut GuestMemory, addr: u64, size: u64) -> u64 {
+    // SAFETY: `mem` is valid for the duration of the compiled block call.
+    let m = unsafe { &*mem };
+    m.read_int(addr, size as usize).unwrap_or(0)
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "C" fn jit_mem_write(mem: *mut GuestMemory, addr: u64, size: u64, val: u64) {
+    // SAFETY: `mem` is valid for the duration of the compiled block call.
+    let m = unsafe { &mut *mem };
+    let _ = m.write_int(addr, size as usize, val);
+}
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 unsafe extern "C" {
@@ -117,6 +131,7 @@ impl Emitter {
     }
 
     /// Load guest `Xn` (or `XZR` -> 0, or `SP` when `allow_sp`) into `rax`.
+    /// Expects `cpu` pointer in `r15`.
     fn load_rax(&mut self, reg: u32, sf: bool, allow_sp: bool) {
         if reg == 31 && !allow_sp {
             self.bytes(&[0x31, 0xC0]); // xor eax, eax
@@ -124,14 +139,15 @@ impl Emitter {
         }
         let off = if reg == 31 { SP_OFF } else { REGS_OFF + (reg as i32) * 8 };
         if sf {
-            self.bytes(&[0x48, 0x8B, 0x87]); // mov rax, [rdi + disp32]
+            self.bytes(&[0x49, 0x8B, 0x87]); // mov rax, [r15 + disp32]
         } else {
-            self.bytes(&[0x8B, 0x87]); // mov eax, [rdi + disp32] (zero-extends to rax)
+            self.bytes(&[0x41, 0x8B, 0x87]); // mov eax, [r15 + disp32]
         }
         self.i32(off);
     }
 
     /// Load guest `Xn` (or `XZR` -> 0) into `rcx`.
+    /// Expects `cpu` pointer in `r15`.
     fn load_rcx(&mut self, reg: u32, sf: bool) {
         if reg == 31 {
             self.bytes(&[0x31, 0xC9]); // xor ecx, ecx
@@ -139,14 +155,15 @@ impl Emitter {
         }
         let off = REGS_OFF + (reg as i32) * 8;
         if sf {
-            self.bytes(&[0x48, 0x8B, 0x8F]); // mov rcx, [rdi + disp32]
+            self.bytes(&[0x49, 0x8B, 0x8F]); // mov rcx, [r15 + disp32]
         } else {
-            self.bytes(&[0x8B, 0x8F]); // mov ecx, [rdi + disp32]
+            self.bytes(&[0x41, 0x8B, 0x8F]); // mov ecx, [r15 + disp32]
         }
         self.i32(off);
     }
 
     /// Store `rax` into guest `Xd` (or drop on `XZR`, or `SP` when `allow_sp`).
+    /// Expects `cpu` pointer in `r15`.
     fn store_rax(&mut self, reg: u32, sf: bool, allow_sp: bool) {
         if reg == 31 && !allow_sp {
             return;
@@ -155,13 +172,14 @@ impl Emitter {
         if !sf {
             self.bytes(&[0x89, 0xC0]); // mov eax, eax (zero-extend 32->64)
         }
-        self.bytes(&[0x48, 0x89, 0x87]); // mov [rdi + disp32], rax
+        self.bytes(&[0x49, 0x89, 0x87]); // mov [r15 + disp32], rax
         self.i32(off);
     }
 
     fn load_xmm_s(&mut self, xmm: u8, vreg: u32, is64: bool) {
-        // movss/movsd xmmN, [rdi + disp32]
+        // movss/movsd xmmN, [r15 + disp32]
         self.b(if is64 { 0xF2 } else { 0xF3 });
+        self.b(0x41);
         self.b(0x0F);
         self.b(0x10);
         self.b(0x87 | (xmm << 3));
@@ -169,18 +187,51 @@ impl Emitter {
     }
 
     fn store_xmm0_v(&mut self, vreg: u32, is64: bool) {
-        // ARM64 scalar FP writes zero the upper bits of Vd:
-        // xorps xmm3, xmm3; movss/movsd xmm3, xmm0; movups [rdi + disp32], xmm3
+        // xorps xmm3, xmm3; movss/movsd xmm3, xmm0; movups [r15 + disp32], xmm3
         self.bytes(&[0x0F, 0x57, 0xDB]);
         self.b(if is64 { 0xF2 } else { 0xF3 });
         self.bytes(&[0x0F, 0x10, 0xD8]);
-        self.bytes(&[0x0F, 0x11, 0x9F]);
+        self.bytes(&[0x41, 0x0F, 0x11, 0x9F]);
         self.i32(V_OFF + (vreg as i32) * 16);
+    }
+
+    fn emit_prologue(&mut self) {
+        // push r14; push r15; sub rsp, 8 (keeps 16-byte stack alignment for helper calls)
+        // mov r15, rdi (cpu); mov r14, rsi (mem)
+        self.bytes(&[0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x08]);
+        self.bytes(&[0x49, 0x89, 0xFF]); // mov r15, rdi
+        self.bytes(&[0x49, 0x89, 0xF6]); // mov r14, rsi
+    }
+
+    fn emit_epilogue_ret_rax(&mut self) {
+        // add rsp, 8; pop r15; pop r14; ret
+        self.bytes(&[0x48, 0x83, 0xC4, 0x08, 0x41, 0x5F, 0x41, 0x5E, 0xC3]);
     }
 
     fn emit_ret_pc(&mut self, next_pc: u64) {
         self.mov_rax_imm64(next_pc);
-        self.b(0xC3); // ret
+        self.emit_epilogue_ret_rax();
+    }
+
+    /// Call `jit_mem_read(mem=r14, addr=rax, size=size)`. Result is returned in `rax`.
+    fn emit_call_mem_read(&mut self, size: u64) {
+        self.bytes(&[0x4C, 0x89, 0xF7]); // mov rdi, r14
+        self.bytes(&[0x48, 0x89, 0xC6]); // mov rsi, rax
+        self.bytes(&[0x48, 0xBA]);       // mov rdx, size
+        self.u64(size);
+        self.mov_rax_imm64(jit_mem_read as *const () as usize as u64);
+        self.bytes(&[0xFF, 0xD0]);       // call rax
+    }
+
+    /// Call `jit_mem_write(mem=r14, addr=rax, size=size, val=rcx)`.
+    fn emit_call_mem_write(&mut self, size: u64) {
+        self.bytes(&[0x4C, 0x89, 0xF7]); // mov rdi, r14
+        self.bytes(&[0x48, 0x89, 0xC6]); // mov rsi, rax
+        self.bytes(&[0x48, 0xBA]);       // mov rdx, size
+        self.u64(size);
+        // rcx already holds val!
+        self.mov_rax_imm64(jit_mem_write as *const () as usize as u64);
+        self.bytes(&[0xFF, 0xD0]);       // call rax
     }
 
     /// Emit one AArch64 instruction. Returns `Ok(Some(branch_target))` for a
@@ -193,6 +244,117 @@ impl Emitter {
             let disp = ((imm26 << 38) >> 36) as i64;
             let target = (pc as i64).wrapping_add(disp) as u64;
             return Ok(Some(target));
+        }
+        // CBZ / CBNZ (compare and branch on zero/non-zero) — terminates block with exact target
+        if (instr & 0x7E00_0000) == 0x3400_0000 {
+            let sf = (instr >> 31) != 0;
+            let is_nz = ((instr >> 24) & 1) != 0;
+            let imm19 = ((instr >> 5) & 0x7FFFF) as i64;
+            let disp = ((imm19 << 45) >> 43) as i64;
+            let taken = (pc as i64).wrapping_add(disp) as u64;
+            let fall = pc.wrapping_add(4);
+            let rt = instr & 31;
+            self.load_rax(rt, sf, false);
+            self.bytes(&[0x48, 0x85, 0xC0]); // test rax, rax
+            self.mov_rax_imm64(taken);
+            self.mov_rcx_imm64(fall);
+            if is_nz {
+                self.bytes(&[0x48, 0x0F, 0x44, 0xC1]); // cmove rax, rcx (if zero, take fall)
+            } else {
+                self.bytes(&[0x48, 0x0F, 0x45, 0xC1]); // cmovne rax, rcx (if non-zero, take fall)
+            }
+            return Ok(Some(u64::MAX)); // sentinel: rax already set
+        }
+        // LDR / STR (unsigned offset): integer (8/16/32/64) and FP/SIMD scalar S/D
+        if (instr & 0x3B00_0000) == 0x3900_0000 {
+            let size = (instr >> 30) & 3;
+            let is_fp = ((instr >> 26) & 1) != 0;
+            let opc = (instr >> 22) & 3;
+            if is_fp && size < 2 { return Err(()); }
+            let nbytes = 1u64 << size;
+            let imm12 = ((instr >> 10) & 0xFFF) as u64;
+            let offset = imm12 * nbytes;
+            let rn = (instr >> 5) & 31;
+            let rt = instr & 31;
+            let is_store = opc == 0;
+            let is_load_u = opc == 1;
+            if !is_store && !is_load_u { return Err(()); }
+            self.load_rax(rn, true, true);
+            if offset != 0 {
+                self.mov_rcx_imm64(offset);
+                self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+            }
+            if is_store {
+                if is_fp {
+                    // mov rcx, [r15 + V_OFF + rt*16]
+                    self.bytes(&[0x49, 0x8B, 0x8F]);
+                    self.i32(V_OFF + (rt as i32) * 16);
+                } else {
+                    self.load_rcx(rt, size == 3);
+                }
+                self.emit_call_mem_write(nbytes);
+            } else {
+                self.emit_call_mem_read(nbytes);
+                if is_fp {
+                    // Zero upper bits of Vd and write low 32/64 bits.
+                    if size == 2 {
+                        self.bytes(&[0x89, 0xC0]); // zero-extend 32->64
+                    }
+                    self.bytes(&[0x49, 0x89, 0x87]);
+                    self.i32(V_OFF + (rt as i32) * 16);
+                    self.bytes(&[0x49, 0xC7, 0x87]); // mov qword [r15 + disp32], 0
+                    self.i32(V_OFF + (rt as i32) * 16 + 8);
+                    self.i32(0);
+                } else {
+                    self.store_rax(rt, size == 3, false);
+                }
+            }
+            return Ok(None);
+        }
+        // LDR / STR (register offset, LSL #0 or #size, option == 0b011 UXTX)
+        if (instr & 0x3B20_0C00) == 0x3820_0800 && ((instr >> 13) & 7) == 3 {
+            let size = (instr >> 30) & 3;
+            let is_fp = ((instr >> 26) & 1) != 0;
+            let opc = (instr >> 22) & 3;
+            let shift_bit = ((instr >> 12) & 1) != 0;
+            if is_fp && size < 2 { return Err(()); }
+            let nbytes = 1u64 << size;
+            let rm = (instr >> 16) & 31;
+            let rn = (instr >> 5) & 31;
+            let rt = instr & 31;
+            let is_store = opc == 0;
+            let is_load_u = opc == 1;
+            if !is_store && !is_load_u { return Err(()); }
+            self.load_rax(rn, true, true);
+            self.load_rcx(rm, true);
+            if shift_bit && size > 0 {
+                self.bytes(&[0x48, 0xC1, 0xE1, size as u8]); // shl rcx, size
+            }
+            self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+            if is_store {
+                if is_fp {
+                    self.bytes(&[0x49, 0x8B, 0x8F]);
+                    self.i32(V_OFF + (rt as i32) * 16);
+                } else {
+                    self.load_rcx(rt, size == 3);
+                }
+                self.emit_call_mem_write(nbytes);
+            } else {
+                self.emit_call_mem_read(nbytes);
+                if is_fp {
+                    if size == 2 {
+                        self.bytes(&[0x89, 0xC0]);
+                    }
+                    self.bytes(&[0x49, 0x89, 0x87]);
+                    self.i32(V_OFF + (rt as i32) * 16);
+                    self.bytes(&[0x49, 0xC7, 0x87]);
+                    self.i32(V_OFF + (rt as i32) * 16 + 8);
+                    self.i32(0);
+                } else {
+                    self.store_rax(rt, size == 3, false);
+                }
+            }
+            return Ok(None);
         }
         // ADD / SUB (immediate, non-flag-setting)
         if (instr & 0x3F80_0000) == 0x1100_0000 {
@@ -310,7 +472,7 @@ impl Emitter {
             return Ok(None);
         }
         // Scalar FP data-processing (3 source): FMADD/FMSUB/FNMADD/FNMSUB
-        if (instr & 0xFF20_0000) == 0x1F00_0000 {
+        if (instr & 0xFF00_0000) == 0x1F00_0000 {
             let ftype = (instr >> 22) & 3;
             let is64 = match ftype {
                 0 => false,
@@ -404,7 +566,7 @@ impl JitCache {
     /// Execute a compiled basic block starting at `cpu.pc`. Returns `true` if
     /// at least one instruction was executed natively (and updates `cpu.pc`).
     #[cfg(all(unix, target_arch = "x86_64"))]
-    pub fn try_run(&mut self, cpu: &mut Cpu, memory: &GuestMemory) -> bool {
+    pub fn try_run(&mut self, cpu: &mut Cpu, memory: &mut GuestMemory) -> bool {
         let start_pc = cpu.pc;
         if start_pc & 3 != 0 {
             return false;
@@ -418,7 +580,7 @@ impl JitCache {
             compiled
         };
         if let Some(f) = func {
-            cpu.pc = f(cpu as *mut Cpu);
+            cpu.pc = f(cpu as *mut Cpu, memory as *mut GuestMemory);
             self.executed_blocks += 1;
             true
         } else {
@@ -427,7 +589,7 @@ impl JitCache {
     }
 
     #[cfg(not(all(unix, target_arch = "x86_64")))]
-    pub fn try_run(&mut self, _cpu: &mut Cpu, _memory: &GuestMemory) -> bool {
+    pub fn try_run(&mut self, _cpu: &mut Cpu, _memory: &mut GuestMemory) -> bool {
         false
     }
 
@@ -435,9 +597,11 @@ impl JitCache {
     fn compile(&mut self, start_pc: u64, memory: &GuestMemory) -> Option<BlockFn> {
         let code = self.code.as_mut()?;
         let mut em = Emitter::new();
+        em.emit_prologue();
         let mut pc = start_pc;
         let mut count = 0usize;
         let mut exit_pc = start_pc;
+        let mut rax_has_pc = false;
         while count < MAX_BLOCK_INSNS {
             let Ok(instr) = memory.fetch_u32(pc) else { break };
             match em.lower(pc, instr) {
@@ -447,7 +611,11 @@ impl JitCache {
                     count += 1;
                 }
                 Ok(Some(target)) => {
-                    exit_pc = target;
+                    if target == u64::MAX {
+                        rax_has_pc = true;
+                    } else {
+                        exit_pc = target;
+                    }
                     count += 1;
                     break;
                 }
@@ -457,7 +625,11 @@ impl JitCache {
         if count == 0 {
             return None;
         }
-        em.emit_ret_pc(exit_pc);
+        if rax_has_pc {
+            em.emit_epilogue_ret_rax();
+        } else {
+            em.emit_ret_pc(exit_pc);
+        }
         let func = code.emit_slice(&em.buf)?;
         self.compiled_blocks += 1;
         Some(func)
@@ -500,7 +672,7 @@ mod tests {
         let mut cpu_jit = Cpu::new();
         cpu_jit.pc = base;
         let mut jit = JitCache::new();
-        assert!(jit.try_run(&mut cpu_jit, &mem));
+        assert!(jit.try_run(&mut cpu_jit, &mut mem));
         assert_eq!(jit.compiled_blocks, 1);
         assert_eq!(jit.executed_blocks, 1);
         assert_eq!(cpu_jit.regs[..6], cpu_interp.regs[..6]);
@@ -542,10 +714,65 @@ mod tests {
         cpu_jit.set_v_s_f32(0, 3.0);
         cpu_jit.set_v_s_f32(1, 2.5);
         let mut jit = JitCache::new();
-        assert!(jit.try_run(&mut cpu_jit, &mem));
+        assert!(jit.try_run(&mut cpu_jit, &mut mem));
         for r in 0..=6 {
             assert_eq!(cpu_jit.get_v_q(r), cpu_interp.get_v_q(r), "v{r} mismatch");
         }
         assert_eq!(cpu_jit.pc, cpu_interp.pc);
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_fmod_imdct_and_cbz() {
+        let code_base = 0x30000u64;
+        let data_base = 0x40000u64;
+        // Exact FMOD Vorbis IMDCT inner pattern (0xb4a24..0xb4a44) + CBZ
+        let program: [u32; 8] = [
+            0xBC61_6982, // ldr   s2, [x12, x1]
+            0xBC62_6943, // ldr   s3, [x10, x2]
+            0x1E21_0842, // fmul  s2, s2, s1
+            0x1F20_8862, // fmsub s2, s3, s0, s2 (Wait: o1=0,o0=1,rm=0,ra=2,rn=3 -> s2 - s3*s0)
+            0xBC23_6A82, // str   s2, [x20, x3]
+            0x9100_1063, // add   x3, x3, #4
+            0x3500_0086, // cbnz  w6, +16
+            0xD280_0027, // movz  x7, #1
+        ];
+        let mut mem_i = GuestMemory::new();
+        let mut mem_j = GuestMemory::new();
+        for m in [&mut mem_i, &mut mem_j] {
+            m.map_zero(code_base, 0x1000).unwrap();
+            m.map_zero(data_base, 0x1000).unwrap();
+            for (i, ins) in program.iter().enumerate() {
+                m.write_u32(code_base + (i as u64) * 4, *ins).unwrap();
+            }
+            m.write_u32(data_base + 0x10, 3.5f32.to_bits()).unwrap();
+            m.write_u32(data_base + 0x20, 2.0f32.to_bits()).unwrap();
+        }
+        let setup = |c: &mut Cpu| {
+            c.pc = code_base;
+            c.set_x(12, data_base);
+            c.set_x(1, 0x10);
+            c.set_x(10, data_base);
+            c.set_x(2, 0x20);
+            c.set_x(20, data_base + 0x100);
+            c.set_x(3, 0);
+            c.set_x(6, 1); // taken CBNZ
+            c.set_v_s_f32(0, 1.5);
+            c.set_v_s_f32(1, 4.0);
+        };
+        let mut ci = Cpu::new();
+        let mut cj = Cpu::new();
+        setup(&mut ci);
+        setup(&mut cj);
+        let mut hooks = NoHooks;
+        for _ in 0..7 {
+            step(&mut ci, &mut mem_i, &mut hooks).unwrap();
+        }
+        let mut jit = JitCache::new();
+        assert!(jit.try_run(&mut cj, &mut mem_j));
+        assert_eq!(cj.pc, ci.pc);
+        assert_eq!(cj.x(3), ci.x(3));
+        assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
+        assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
+        assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
     }
 }

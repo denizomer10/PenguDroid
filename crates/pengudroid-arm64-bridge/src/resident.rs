@@ -1476,7 +1476,7 @@ impl Runtime {
                 let r = step(&mut cpu, &mut self.memory, &mut hooks);
                 prof_step_ns += (t0.elapsed().as_nanos() as u64) * 1024;
                 r
-            } else if jit_enabled && !trace_exit && !trace_progress && jit_cache.try_run(&mut cpu, &self.memory) {
+            } else if jit_enabled && !trace_exit && !trace_progress && jit_cache.try_run(&mut cpu, &mut self.memory) {
                 Ok(Step::Continue)
             } else {
                 inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks)
