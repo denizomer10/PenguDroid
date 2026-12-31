@@ -12,9 +12,9 @@ use crate::memory::{GuestMemory, TLB_MASK};
 /// Signature of a compiled ARM64 basic block: `(cpu: *mut Cpu, mem: *mut GuestMemory) -> next_pc`.
 pub type BlockFn = extern "C" fn(*mut Cpu, *mut GuestMemory) -> u64;
 
-const L1_SIZE: usize = 65536;
+const L1_SIZE: usize = 262_144;
 const L1_MASK: usize = L1_SIZE - 1;
-const MAX_BLOCK_INSNS: usize = 48;
+const MAX_BLOCK_INSNS: usize = 96;
 const CODE_BUF_SIZE: usize = 64 * 1024 * 1024; // 64 MiB executable slab (auto-flushed on full)
 
 const REGS_OFF: i32 = std::mem::offset_of!(Cpu, regs) as i32;
@@ -1651,7 +1651,7 @@ impl JitCache {
         if start_pc & 3 != 0 {
             return 0;
         }
-        let slot = ((start_pc >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & L1_MASK;
+        let slot = ((start_pc >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 46) as usize & L1_MASK;
         let (func, insns) = if self.l1[slot].pc == start_pc {
             (self.l1[slot].func, self.l1[slot].insns)
         } else if let Some(&(f, n)) = self.l2.get(&start_pc) {
@@ -1701,7 +1701,7 @@ impl JitCache {
             if start_pc < lo || start_pc >= hi || (start_pc & 3) != 0 {
                 return (ran, false);
             }
-            let slot = ((start_pc >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & L1_MASK;
+            let slot = ((start_pc >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 46) as usize & L1_MASK;
             let (func, insns) = if self.l1[slot].pc == start_pc {
                 (self.l1[slot].func, self.l1[slot].insns)
             } else if let Some(&(f, n)) = self.l2.get(&start_pc) {
