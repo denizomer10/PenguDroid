@@ -836,12 +836,13 @@ impl Emitter {
                 _ => return Err(()),
             }
         }
-        // LDR / STR (unscaled LDUR/STUR, post-index, pre-index) — unsigned int (8/16/32/64, V==0)
-        if (instr & 0x3F20_0000) == 0x3800_0000 {
+        // LDR / STR (unscaled LDUR/STUR, post-index, pre-index) — unsigned int (8/16/32/64) and FP/SIMD scalar S/D
+        if (instr & 0x3B20_0000) == 0x3800_0000 {
             let size = (instr >> 30) & 3;
+            let is_fp = ((instr >> 26) & 1) != 0;
             let opc = (instr >> 22) & 3;
             let idx_mode = (instr >> 10) & 3; // 0=unscaled, 1=post-index, 3=pre-index
-            if idx_mode == 2 { return Err(()); }
+            if idx_mode == 2 || (is_fp && size < 2) { return Err(()); }
             let is_store = opc == 0;
             let is_load_u = opc == 1;
             if !is_store && !is_load_u { return Err(()); }
@@ -860,11 +861,27 @@ impl Emitter {
                 self.store_rax(rn, true, true);
             }
             if is_store {
-                self.load_rcx(rt, size == 3);
+                if is_fp {
+                    self.bytes(&[0x49, 0x8B, 0x8F]);
+                    self.i32(V_OFF + (rt as i32) * 16);
+                } else {
+                    self.load_rcx(rt, size == 3);
+                }
                 self.emit_call_mem_write(nbytes);
             } else {
                 self.emit_call_mem_read(nbytes);
-                self.store_rax(rt, size == 3, false);
+                if is_fp {
+                    if size == 2 {
+                        self.bytes(&[0x89, 0xC0]); // zero-extend 32->64
+                    }
+                    self.bytes(&[0x49, 0x89, 0x87]);
+                    self.i32(V_OFF + (rt as i32) * 16);
+                    self.bytes(&[0x49, 0xC7, 0x87]);
+                    self.i32(V_OFF + (rt as i32) * 16 + 8);
+                    self.i32(0);
+                } else {
+                    self.store_rax(rt, size == 3, false);
+                }
             }
             if idx_mode == 1 {
                 // post-index writeback: rn = rn + imm9

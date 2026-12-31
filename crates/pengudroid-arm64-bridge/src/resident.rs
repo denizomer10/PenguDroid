@@ -1586,7 +1586,7 @@ impl Runtime {
                 let lo = self.last_guest_lo;
                 let hi = self.last_guest_hi;
                 if matches!(step_result, Ok(Step::Continue)) && cpu.pc >= lo && cpu.pc < hi && self.scheduling_active && self.nested_depth == 0 && !self.yield_requested {
-                    let budget = 250_000u64.saturating_sub(self.slice_steps).min(64);
+                    let budget = 250_000u64.saturating_sub(self.slice_steps).min(4096);
                     let mut ran = 0u64;
                     while ran < budget {
                         if jit_enabled {
