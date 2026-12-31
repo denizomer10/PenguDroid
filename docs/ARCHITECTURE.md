@@ -1,114 +1,63 @@
-# PenguDroid architecture
+# PenguDroid Architecture & Reference
 
-PenguDroid runs Android applications as ordinary Linux processes through its own
-independent runtime: the **Pengu** DEX VM (`pengudroid-dexvm`), a JNI host, core
-Java/Android builtins, host ABI shims and the cross-platform native infrastructure
-ported from DivaX Native. No Android runtime image, ART, framework JARs, VM, container
-or root access is part of the target architecture.
+PenguDroid executes Android applications as ordinary Linux processes without an Android system image, ART, framework JARs, Berberis, KVM, or containers.
 
-Historical ART-backed screenshots in `docs/` are retained as provenance only; they do
-not describe a runtime requirement or the current execution path.
-
-## Execution and host services
+## Overview
 
 ```mermaid
 flowchart TB
-    APK[APK / split bundle] --> CLI[CLI / desktop launcher]
-    CLI --> P[Pengu: own DEX interpreter + JNI + builtins]
-    CLI --> N[NativeActivity host]
-    P --> B[pengudroid-arm64: own ELF loader + interpreter + NativeBridgeItf]
-    N --> B
-    P --> S[PenguDroid native ABI shims]
-    N --> S
-    B --> S
-    S --> GPU[Host graphics: EGL / Vulkan]
-    GPU --> D[Daemon: DMA-BUF / shared memory / input broker]
-    D --> W[Wayland compositor]
-    S --> AUDIO[pengudroid-audio: ALSA / CoreAudio / WASAPI / AAudio]
-    S --> VIDEO[pengudroid-video: FFmpeg / VideoToolbox / MediaCodec]
-    S --> CTRL[pengudroid-controller: evdev / GameController / XInput+WinRT / Android]
-    S --> GPUPOL[pengudroid-gpu: present-mode, zero-copy, memory pools]
+    APK["APK / XAPK / APKM / APKS"] --> CLI["pengudroid-cli (launcher)"]
+    CLI -->|"native x86_64 libmain.so"| NAT["NativeActivity host"]
+    CLI -->|"DEX / ARM64 (default: pengu)"| VM["pengudroid-dexvm (DexVM + JNI + stdlib)"]
+    VM --> BR["pengudroid-arm64-bridge (own NativeBridgeItf v8)"]
+    BR --> CPU["pengudroid-arm64 (ELF64 loader + AArch64 interpreter)"]
+    BR --> GL["pengudroid-gleshim / pengudroid-vkshim"]
+    NAT --> GL
+    GL --> DM["pengudroid-daemon (Wayland / DMA-BUF / input)"]
+    VM --> SH["pengudroid-shim (bionic & host ABI shims)"]
+    SH --> AUD["pengudroid-audio (ALSA / CoreAudio / WASAPI / AAudio)"]
+    SH --> VID["pengudroid-video (FFmpeg / VideoToolbox / MediaCodec)"]
+    SH --> CTRL["pengudroid-controller (evdev / GameController / XInput)"]
 ```
 
-Neither a guest Android kernel nor a booted Android VM/container is required. The
-host kernel, compositor and graphics driver remain real system requirements.
+## Workspace Crates
 
-## Independent DEX and JNI runtime
+| Crate | Responsibility |
+| --- | --- |
+| `pengudroid-cli` | Front-end CLI (`launch`, `native`, `extract`, `doctor`, `info`, `deps`, `gpu-test`, `audio-test`, `video-decode-test`). Defaults all DEX/ARM64 apps to `pengu`. |
+| `pengudroid-dexvm` | Parses DEX files, interprets Dalvik bytecode, hosts `JNINativeInterface` (using `libffi` + C varargs adapter), reentrant monitors, worker threads, `Looper`/`Handler`, and core Java/Android builtins. |
+| `pengudroid-arm64` | Zero-dependency AArch64 ELF64 loader, sparse `GuestMemory` with FxHash page map and split fetch/read/write caches, CPU state, and instruction interpreter with O(1) `op0` top-level dispatch and broad NEON/FP support. |
+| `pengudroid-arm64-bridge` | PenguDroid's own `NativeBridgeItf` v8 shared library (`libpengudroid_arm64_bridge.so`). Manages guest module loading, ELF constructors, x86_64 host-callable trampolines, cooperative round-robin guest threads (`pthread_*`, mutex/cond/sem/futex, `SleepUntil`), `AAssetManager` over APK ZIPs, zlib inflate/deflate, `libandroid.so` symbol routing, and guest→host GL/EGL pointer marshalling. |
+| `pengudroid-nativebridge` | Thin Rust client ABI wrapper for driving `NativeBridgeItf` v8. |
+| `pengudroid-gleshim` | Redirects Android EGL/GLES surfaces to host GPU targets, exports DMA-BUFs to the daemon, and supports frame dumping (`PENGUDROID_DUMP_FRAME*`). |
+| `pengudroid-vkshim` | Android Vulkan WSI implementation backed by host Vulkan images and `pengudroid-gpu` present-mode policies. |
+| `pengudroid-daemon` | Host broker for Wayland surfaces, DMA-BUF presentation, audio draining, properties, and input forwarding. |
+| `pengudroid-shim` | Guest ABI translation shim (bionic libc, logging, rootfs path guards, audio sinks). |
+| `pengudroid-audio` | Lock-free SPSC PCM ring and native audio backends (Linux ALSA, macOS CoreAudio, Windows WASAPI, Android AAudio). |
+| `pengudroid-video` | Shared NV12 frame types, Annex-B splitter, and decoders (FFmpeg, VideoToolbox, MediaCodec). |
+| `pengudroid-controller` | Normalized gamepad state and haptics across Linux, macOS, Windows, and Android. |
+| `pengudroid-gpu` | Fast handle maps, block allocator, present-mode and zero-copy policy helpers. |
+| `pengudroid-gui` | Optional Slint desktop launcher delegating directly to `pengudroid launch`. |
+| `pengudroid-elf` / `proto` / `socket` / `input` / `device` / `hostgpu` / `runtime` | Shared ELF helpers, IPC protocol, sockets, keymaps, device profiles, and host GPU utilities. |
 
-`pengudroid-dexvm` parses DEX tables, indexes classes and methods, interprets
-bytecode and stores objects in its heap. Parsed method code uses shared immutable
-storage. First-definition class identity is preserved across DEX loads. The heap
-currently retains objects; there is no complete garbage collector.
+## Execution Model
 
-Java/Android builtins implement a limited subset of core classes, application
-paths, messages, strings, collections and synchronization helpers. Unresolved
-calls are counted and logged. Strict diagnostic mode rejects missing calls; the
-normal experimental mode retains descriptor defaults for compatibility with the
-prototype. A successful lifecycle return does not imply successful rendering.
+### DexVM (`pengudroid-dexvm`)
+- Loads all `classes*.dex` entries from the APK while preserving first-definition class identity.
+- Runs manifest `Application` lifecycle before launching the main `Activity`.
+- Uses `libffi` for typed JNI outbound calls and a C adapter (`src/native_abi.c`) for ellipsis/`va_list`/`jvalue` JNI calls.
+- Supports `NewByteArray`/`NewShortArray`/`NewIntArray`, `Get/Release*ArrayElements`, `Set*ArrayRegion`, UTF-16/modified UTF-8 strings, and pending exception propagation.
+- Implements core Java collections (`HashMap`, `LinkedHashMap`, `Hashtable`, `ArrayList`, `LinkedList`, `HashSet`), `Bundle`, `Window`, `View`, `Display`, `SensorManager`, `AudioManager`, and notification stubs.
 
-The JNI host provides a function table and object/method/field handles. Native
-outbound calls use cached libffi interfaces with typed arguments/returns. JNI
-ellipsis, `va_list` and `jvalue` entry points use a C adapter. JNI string APIs handle
-UTF-16 and modified UTF-8; pending exceptions are carried back to the interpreter.
-Workers own separate interpreters with shared immutable DEX and synchronized
-heap/statics. HandlerThread/Looper queues and reentrant DEX/JNI monitors execute real
-work. JNI attachment and proxy/reflection metadata support a tested subset;
-reference management and general framework coverage remain incomplete. See
-[threading contracts](DEXVM_THREADING.md).
+### Own ARM64 Interpreter & Bridge (`pengudroid-arm64` + `pengudroid-arm64-bridge`)
+- Loads ARM64 `.so` libraries from the app prefix into sparse guest memory and executes `DT_INIT`/`DT_INIT_ARRAY`.
+- Intercepts guest imports (`libc`, `libm`, `libpthread`, `libz`, `libdl`, `liblog`, `libandroid`, `libEGL`, `libGLESv2`) and forwards GL/EGL calls with full guest-to-host pointer marshalling (including `glUniformMatrix*` at argument index 3, `glCompressedTexImage2D`, `glInvalidateFramebuffer`, and bounded `glVertexAttribPointer` slot buffers).
+- Schedules guest threads cooperatively using a round-robin ring (`[1, ...guest_tids]`) with `SleepUntil(Instant)` deadlines for `nanosleep`/`usleep`/`sleep` and prioritized main-thread slices (`400k` vs `100k` steps).
+- Caches trace env flags (`PENGUDROID_ARM64_TRACE_*`, `PENGUDROID_TRACE_GL`, `PENGUDROID_TRACE_EXIT`) via `OnceLock<bool>` and caches the active guest code range in `is_guest_pc`.
 
-ARM64 native libraries use the translator/proxy infrastructure. The translator
-needs host C++ support and an ARM64 native support bundle; these are separate from
-any Android runtime or framework JARs. The native bundle contains a dependency-checked
-native closure in a flat `native/` directory; its descriptor maps native ABI paths
-without materializing `system/` or `apex/`.
+## Known Limitations & Roadmap
 
-## Cross-platform native layers
-
-Four workspace crates carry the native backends ported from DivaX Native:
-
-- **`pengudroid-audio`** — lock-free SPSC PCM ring and realtime device backends:
-  ALSA (dynamic `libasound`, hardware-first then PipeWire/PulseAudio `default`) on
-  Linux, Core Audio on macOS, WASAPI on Windows, AAudio on Android. Used by the
-  daemon audio broker, the guest shim sinks (`AAudio`, `AudioTrack`, OpenSL ES) and
-  `pengudroid audio-test`.
-- **`pengudroid-video`** — shared NV12 picture type and Annex-B splitter with
-  FFmpeg (runtime-loaded) on Linux/Windows, VideoToolbox on macOS and MediaCodec on
-  Android. On Linux the daemon also retains the zero-copy DMA-BUF hardware bridge
-  (VA-API / Vulkan Video).
-- **`pengudroid-controller`** — normalized gamepad state, layout detection, stick
-  deadzones and haptics over evdev + force feedback (Linux), GameController + Core
-  Haptics (macOS), XInput + WinRT (Windows) and the Android input queue.
-- **`pengudroid-gpu`** — fast handle maps, 64 MiB memory-block suballocation,
-  vendor classification, present-mode policy and zero-copy toggles; consumed by the
-  Vulkan WSI shim.
-- **`pengudroid-arm64` / `pengudroid-arm64-bridge`** — self-contained AArch64 ELF64
-  loader + interpreter and own `NativeBridgeItf` v8 bridge, replacing any external
-  ARM64 translator binary.
-
-See [PORTED_INFRASTRUCTURE.md](PORTED_INFRASTRUCTURE.md) for the API surface,
-environment variables and verification status.
-
-## Graphics and input
-
-`pengudroid-gleshim` redirects Android EGL surfaces to host GPU targets and presents
-exported DMA-BUFs through the daemon. `pengudroid-vkshim` implements Android Vulkan
-WSI with host Vulkan images and advertises FIFO, mailbox and immediate present modes.
-
-On RTX 3080, linear SRGB images cannot serve as the requested swapchain color
-attachments. Vulkan WSI therefore enumerates and validates exportable single-plane
-DRM modifiers, allocates with a validated modifier, and submits its real modifier,
-stride and offset. Hosts without the extension retain the linear allocation path.
-
-Vulkan surface creation subscribes to the shared input queue. Physical controller
-events use the evdev/hotplug reader; the newer cross-platform controller crate is
-available for apphost/launcher integration across Linux, macOS, Windows and Android.
-
-## Packaging and verification
-
-`tools/build-appimage.sh --pengu` creates the independent profile. It refuses
-ART/framework runtime/module options, marks the profile, and disables automatic
-runtime setup in both launchers. `--portable` packages the host userspace closure,
-including libffi. It cannot bundle a compatible host kernel or GPU kernel driver.
-
-See [API documentation](API.md), [ported infrastructure](PORTED_INFRASTRUCTURE.md),
-[limitations](LIMITATIONS.md) and [native bridge](NATIVE_BRIDGE.md).
+- **BBR2 post-splash screen:** Splash animation (`VECTOR UNIT`, `1280×720`) renders cleanly and sustains 3,200+ swaps, then stays on white after frame 50; diagnosing the transition to the main menu/race scene is the immediate priority.
+- **Interpreter throughput:** Pure-Rust interpretation runs at ~15–20 MIPS (~13 FPS on BBR2 splash). Basic-block / decoded-IR caching and true parallel guest threads are planned next.
+- **DexVM GC & completeness:** Heap objects are retained without full GC; 16 Java methods remain unimplemented during BBR2 startup.
+- **Host platform:** The daemon and graphics shims currently target Linux/Wayland.

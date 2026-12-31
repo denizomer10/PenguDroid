@@ -308,8 +308,7 @@ pub fn assess(facts: &Facts) -> Vec<Requirement> {
             requirement(
                 "ARM64 code on x86_64",
                 Status::Partial,
-                "runs through the Berberis native bridge (Beach Buggy Racing 2 does); build it \
-                 with tools/build-nativebridge.py and set PENGUDROID_NATIVE_BRIDGE_LIB",
+                "runs through PenguDroid's own ARM64 translation bridge (`libpengudroid_arm64_bridge.so`)",
             )
         } else {
             requirement(

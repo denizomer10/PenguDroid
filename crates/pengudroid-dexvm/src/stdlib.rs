@@ -46,7 +46,7 @@ pub(crate) fn value_to_string(heap: &Heap, v: &Value) -> String {
 
 pub fn builtin_interfaces(class:&str)->&'static [&'static str] {
     match class {
-        "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/IdentityHashMap;" | "Ljava/util/Properties;"=>&["Ljava/util/Map;","Ljava/lang/Cloneable;","Ljava/io/Serializable;"],
+        "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" | "Ljava/util/IdentityHashMap;" | "Ljava/util/Properties;" | "Ljava/util/Hashtable;"=>&["Ljava/util/Map;","Ljava/lang/Cloneable;","Ljava/io/Serializable;"],
         "Ljava/util/concurrent/ConcurrentHashMap;"=>&["Ljava/util/concurrent/ConcurrentMap;","Ljava/util/Map;","Ljava/lang/Cloneable;","Ljava/io/Serializable;"],
         "Ljava/util/concurrent/ConcurrentMap;"=>&["Ljava/util/Map;"],
         "Ljava/util/ArrayList;" | "Ljava/util/concurrent/CopyOnWriteArrayList;" | "Ljava/util/LinkedList;"=>&["Ljava/util/List;","Ljava/util/RandomAccess;","Ljava/lang/Cloneable;","Ljava/io/Serializable;"],
@@ -124,7 +124,7 @@ pub fn builtin_superclass(class_name: &str) -> Option<&'static str> {
     match class_name {
         "Ljava/util/LinkedHashMap;" | "Ljava/util/Properties;"=>Some("Ljava/util/HashMap;"),
         "Ljava/util/LinkedHashSet;"=>Some("Ljava/util/HashSet;"),
-        "Ljava/util/HashMap;" | "Ljava/util/IdentityHashMap;" | "Ljava/util/concurrent/ConcurrentHashMap;"=>Some("Ljava/util/AbstractMap;"),
+        "Ljava/util/HashMap;" | "Ljava/util/IdentityHashMap;" | "Ljava/util/concurrent/ConcurrentHashMap;" | "Ljava/util/Hashtable;"=>Some("Ljava/util/AbstractMap;"),
         "Ljava/util/ArrayList;" | "Ljava/util/concurrent/CopyOnWriteArrayList;" | "Ljava/util/LinkedList;"=>Some("Ljava/util/AbstractList;"),
         "Ljava/io/ByteArrayInputStream;"=>Some("Ljava/io/InputStream;"),
         "Ljava/io/InputStreamReader;" | "Ljava/io/BufferedReader;" | "Ljava/io/StringReader;"=>Some("Ljava/io/Reader;"),
@@ -1908,7 +1908,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "<init>",
         ) => {
             if let Some(id) = args.first().and_then(|v| v.as_ref()) {
@@ -1922,7 +1923,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "put",
         ) => {
             let original_key = args.get(1).cloned().unwrap_or(Value::Ref(None));
@@ -1945,7 +1947,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "putIfAbsent",
         ) => {
             let key = args.get(1).map(|v| value_to_string(heap, v)).unwrap_or_default();
@@ -1970,7 +1973,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "putAll",
         ) => {
             let entries: Vec<(String, Value)> = args
@@ -1994,7 +1998,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "get",
         ) => {
             let key = args.get(1).map(|v| value_to_string(heap, v)).unwrap_or_default();
@@ -2012,7 +2017,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "containsKey",
         ) => {
             let key = args.get(1).map(|v| value_to_string(heap, v)).unwrap_or_default();
@@ -2030,7 +2036,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "remove",
         ) => {
             let key = args.get(1).map(|v| value_to_string(heap, v)).unwrap_or_default();
@@ -2051,7 +2058,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "clear",
         ) => {
             if let Some(id) = args.first().and_then(|v| v.as_ref()) {
@@ -2066,7 +2074,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "size",
         ) => {
             let len = args
@@ -2083,7 +2092,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "isEmpty",
         ) => {
             let empty = args
@@ -2100,7 +2110,8 @@ pub fn try_invoke_builtin(
             "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/IdentityHashMap;"
-            | "Ljava/util/concurrent/ConcurrentHashMap;",
+            | "Ljava/util/concurrent/ConcurrentHashMap;"
+            | "Ljava/util/Hashtable;",
             "entrySet" | "keySet" | "values",
         ) => {
             let (map_id, pairs): (Option<usize>, Vec<(String, Value)>) = args
@@ -3283,7 +3294,7 @@ pub fn try_invoke_builtin(
             let v = heap.new_instance("Landroid/view/View;");
             Ok(BuiltinResult::Handled(Value::Ref(Some(v))))
         }
-        ("Landroid/view/Window;", "setFlags" | "setAttributes") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/view/Window;", "setFlags" | "addFlags" | "clearFlags" | "setAttributes") => Ok(BuiltinResult::Handled(Value::Void)),
         (
             "Landroid/view/View;",
             "setSystemUiVisibility" | "setContentDescription" | "setFocusable" | "setFocusableInTouchMode" | "setId",
@@ -4944,6 +4955,74 @@ pub fn try_invoke_builtin(
                 }
             }
             Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Landroid/app/ActivityManager;", "isLowRamDevice") => Ok(BuiltinResult::Handled(Value::Int(0))),
+        ("Landroid/app/UiModeManager;", "getCurrentModeType") => Ok(BuiltinResult::Handled(Value::Int(1))), // UI_MODE_TYPE_NORMAL
+        ("Landroid/os/Process;", "myUid") => Ok(BuiltinResult::Handled(Value::Int(10000))),
+        ("Landroid/util/Log;", "isLoggable") => Ok(BuiltinResult::Handled(Value::Int(0))),
+        ("Ljava/lang/Integer;", "rotateLeft") => {
+            let v = args.first().and_then(|x| x.as_int().ok()).unwrap_or(0) as u32;
+            let d = args.get(1).and_then(|x| x.as_int().ok()).unwrap_or(0) as u32;
+            Ok(BuiltinResult::Handled(Value::Int(v.rotate_left(d) as i32)))
+        }
+        ("Ljava/util/Objects;", "requireNonNull") => {
+            let obj = args.first().cloned().unwrap_or(Value::Ref(None));
+            Ok(BuiltinResult::Handled(obj))
+        }
+        ("Landroid/os/Bundle;", "keySet") => {
+            let keys: Vec<Value> = args
+                .first()
+                .and_then(|v| v.as_ref())
+                .and_then(|id| match heap.get(id) {
+                    Some(HeapObject::Instance { fields, .. }) => {
+                        Some(fields.keys().cloned().collect::<Vec<_>>())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|k| Value::Ref(Some(heap.new_string(k))))
+                .collect();
+            let set = heap.new_instance("Ljava/util/HashSet;");
+            if let Some(slot) = heap.get_mut(set) {
+                *slot = HeapObject::List(keys);
+            }
+            Ok(BuiltinResult::Handled(Value::Ref(Some(set))))
+        }
+        ("Landroid/view/Window;", "setDecorFitsSystemWindows") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/view/View;", "getRootView") => {
+            let this = args.first().cloned().unwrap_or(Value::Ref(None));
+            Ok(BuiltinResult::Handled(this))
+        }
+        ("Landroid/view/View;", "getRootWindowInsets") => Ok(BuiltinResult::Handled(Value::Ref(None))),
+        ("Landroid/hardware/SensorManager;", "getDefaultSensor") => Ok(BuiltinResult::Handled(Value::Ref(None))),
+        ("Landroid/hardware/SensorManager;", "registerListener") => Ok(BuiltinResult::Handled(Value::Int(0))),
+        ("Landroid/media/AudioManager;", "setAllowedCapturePolicy" | "registerAudioDeviceCallback") => {
+            Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Landroid/media/AudioDeviceCallback;", "<init>") => Ok(BuiltinResult::Handled(Value::Void)),
+        ("Landroid/content/ClipboardManager;", "addPrimaryClipChangedListener") => {
+            Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Landroid/app/NotificationChannel;", "<init>" | "setDescription" | "enableVibration" | "setLockscreenVisibility") => {
+            Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Landroid/app/NotificationManager;", "createNotificationChannel") => {
+            Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Landroid/view/View;", "getWidth") => {
+            let w = std::env::var("PENGUDROID_SURFACE_W")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(1280);
+            Ok(BuiltinResult::Handled(Value::Int(w)))
+        }
+        ("Landroid/view/View;", "getHeight") => {
+            let h = std::env::var("PENGUDROID_SURFACE_H")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(720);
+            Ok(BuiltinResult::Handled(Value::Int(h)))
         }
         ("Ljava/lang/ref/ReferenceQueue;", "<init>") => Ok(BuiltinResult::Handled(Value::Void)),
         ("Ljava/lang/ref/ReferenceQueue;", "poll") => Ok(BuiltinResult::Handled(Value::Ref(None))),

@@ -376,7 +376,7 @@ fn print_report(r: &Report, path: &str) {
         println!("run it with:      pengudroid native {path}");
     } else if !r.verdict().starts_with("not runnable") {
         println!("run it with:      pengudroid launch {path}");
-        println!("                  (needs an Android 17 system tree; see `pengudroid sysroot`)");
+        println!("                  (runs on DexVM / pengudroid-dexvm; no Android system image required)");
     }
     if !r.requirements.is_empty() {
         println!();

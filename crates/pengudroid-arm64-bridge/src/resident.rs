@@ -28,6 +28,36 @@ struct TrampolineTarget {
     shorty: String,
 }
 
+#[inline]
+fn trace_imports() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_TRACE_IMPORTS").is_some())
+}
+
+#[inline]
+fn trace_exit() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_EXIT").is_some())
+}
+
+#[inline]
+fn trace_progress() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_TRACE_PROGRESS").is_some())
+}
+
+#[inline]
+fn trace_gl() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_GL").is_some())
+}
+
+#[inline]
+fn trace_jni() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_TRACE_JNI").is_some())
+}
+
 static TRAMPOLINES: OnceLock<Mutex<HashMap<u64, TrampolineTarget>>> = OnceLock::new();
 
 fn trampolines() -> &'static Mutex<HashMap<u64, TrampolineTarget>> {
@@ -175,6 +205,8 @@ pub struct Runtime {
     deflate_states: HashMap<u64, InflateState>,
     guest_ranges: Vec<(u64, u64)>,
     guest_ranges_dirty: bool,
+    last_guest_lo: u64,
+    last_guest_hi: u64,
     guest_threads: HashMap<u64, GuestThread>,
     next_guest_tid: u64,
     current_tid: u64,
@@ -198,6 +230,7 @@ enum BlockedState {
     Mutex(u64),
     Cond(u64, u64),
     Futex(u64),
+    SleepUntil(std::time::Instant),
 }
 
 struct GuestThread {
@@ -459,6 +492,8 @@ impl Runtime {
             deflate_states: HashMap::new(),
             guest_ranges: Vec::new(),
             guest_ranges_dirty: true,
+            last_guest_lo: 0,
+            last_guest_hi: 0,
             guest_threads: HashMap::new(),
             next_guest_tid: 2,
             current_tid: 1,
@@ -587,6 +622,7 @@ impl Runtime {
         let known = lower.starts_with("libgles")
             || lower.starts_with("libegl")
             || lower.starts_with("libvulkan")
+            || lower == "libandroid.so"
             || lower == "libgl.so"
             || lower == "libgl.so.1";
         if !known {
@@ -1135,12 +1171,19 @@ impl Runtime {
             "glVertexAttribPointer" | "glVertexAttribIPointer" | "glVertexAttribLPointer" => {
                 let ptr = vals[5];
                 if ptr >= (1 << 20) && !is_host_ptr(ptr) {
+                    // Reuse a bounded slot buffer per vertex-attribute index instead of
+                    // leaking 64 KiB on every single draw call (was ~1.7 GiB / 2000 frames).
+                    let idx = (vals[0] as usize) & 31;
                     let buf = self.guest_bytes(ptr, 64 * 1024);
-                    let leaked: Box<[u8]> = buf.into_boxed_slice();
-                    vals[5] = leaked.as_ptr() as u64;
-                    let r = self.gl_call(target, sig, &vals);
-                    std::mem::forget(leaked);
-                    Some(r)
+                    static ATTR_BUFS: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+                    let mut slots = ATTR_BUFS
+                        .get_or_init(|| std::sync::Mutex::new(vec![Vec::new(); 32]))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slots[idx] = buf;
+                    vals[5] = slots[idx].as_ptr() as u64;
+                    drop(slots);
+                    Some(self.gl_call(target, sig, &vals))
                 } else {
                     Some(self.gl_call(target, sig, &vals))
                 }
@@ -1193,8 +1236,9 @@ impl Runtime {
             _ => {
                 if let Some(elem) = gl_uniform_elem_bytes(name) {
                     let count = vals[1] as usize;
-                    let g = vals[2];
-                    return Some(self.gl_call_in_bytes(target, sig, vals, 2, g, count.saturating_mul(elem)));
+                    let ptr_idx = if name.starts_with("glUniformMatrix") { 3 } else { 2 };
+                    let g = vals[ptr_idx];
+                    return Some(self.gl_call_in_bytes(target, sig, vals, ptr_idx, g, count.saturating_mul(elem)));
                 }
                 None
             }
@@ -1227,6 +1271,10 @@ impl Runtime {
         let Some(target) = host_dlsym(name).or_else(|| host_egl_get_proc_address(name)) else {
             return Ok(false);
         };
+        if trace_gl() {
+            eprintln!("[gl-trace] {name} sig={} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x}",
+                String::from_utf8_lossy(sig), cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3));
+        }
         if let Some((ret, fp)) = self.call_gl_marshalled(name, target, cpu, sig) {
             cpu.set_x(0, ret);
             cpu.set_v_q(0, fp);
@@ -1240,7 +1288,11 @@ impl Runtime {
     }
 
 
+    #[inline]
     fn is_guest_pc(&mut self, pc: u64) -> bool {
+        if !self.guest_ranges_dirty && pc >= self.last_guest_lo && pc < self.last_guest_hi {
+            return true;
+        }
         if self.guest_ranges_dirty {
             self.guest_ranges.clear();
             for m in &self.modules {
@@ -1254,12 +1306,21 @@ impl Runtime {
             }
             self.guest_ranges.sort_unstable();
             self.guest_ranges_dirty = false;
+            self.last_guest_lo = 0;
+            self.last_guest_hi = 0;
         }
-        self.guest_ranges.binary_search_by(|&(lo, hi)| {
+        if let Ok(idx) = self.guest_ranges.binary_search_by(|&(lo, hi)| {
             if pc < lo { std::cmp::Ordering::Greater }
             else if pc >= hi { std::cmp::Ordering::Less }
             else { std::cmp::Ordering::Equal }
-        }).is_ok()
+        }) {
+            let (lo, hi) = self.guest_ranges[idx];
+            self.last_guest_lo = lo;
+            self.last_guest_hi = hi;
+            true
+        } else {
+            false
+        }
     }
 
     fn stub_for_pc(&self, pc: u64) -> Option<usize> {
@@ -1285,7 +1346,9 @@ impl Runtime {
         cpu.tpidr_el0 = self.tls_addr;
         cpu.set_x(30, SENTINEL);
         let mut hooks = NoHooks;
-        let trace_exit = std::env::var_os("PENGUDROID_TRACE_EXIT").is_some();
+        let trace_exit = trace_exit();
+        let trace_progress = trace_progress();
+        let trace_imports = trace_imports();
         let profiling = std::env::var_os("PENGUDROID_PROFILE").is_some();
         let mut prof_step_ns: u64 = 0;
         let mut prof_start = std::time::Instant::now();
@@ -1318,7 +1381,7 @@ impl Runtime {
                     self.yield_requested = false;
                     self.slice_steps = 0;
                     self.switch_to_next(&mut cpu);
-                } else if self.slice_steps >= 100_000 {
+                } else if self.slice_steps >= if self.current_tid == 1 { 400_000 } else { 100_000 } {
                     self.slice_steps = 0;
                     self.switch_to_next(&mut cpu);
                 }
@@ -1386,7 +1449,7 @@ impl Runtime {
             steps_until_progress -= 1;
             if steps_until_progress == 0 {
                 steps_until_progress = 200_000;
-                if std::env::var_os("PENGUDROID_ARM64_TRACE_PROGRESS").is_some() {
+                if trace_progress {
                     let wall_ns = prof_start.elapsed().as_nanos() as u64;
                     eprintln!("[pengudroid-arm64] progress thread={:?} steps={step_index} pc=0x{:x} sp=0x{:x} lr=0x{:x} prof_step={:.1}%", std::thread::current().name(), cpu.pc, cpu.sp, cpu.x(30), if wall_ns > 0 { prof_step_ns as f64 * 100.0 / wall_ns as f64 } else { 0.0 });
                     prof_start = std::time::Instant::now();
@@ -1416,11 +1479,11 @@ impl Runtime {
                     // Worker finishing via Continue-to-SENTINEL is handled by
                     // the worker-finish check at the top of the next iteration.
                     if let Some(idx) = self.stub_for_pc(next) {
-                        let name = self.import_names[idx].clone();
-                        if std::env::var_os("PENGUDROID_ARM64_TRACE_IMPORTS").is_some() {
-                            eprintln!("[pengudroid-arm64] import {name}");
+                        if trace_imports {
+                            eprintln!("[pengudroid-arm64] import {}", self.import_names[idx]);
                         }
-                    self.call_import(&name, &mut cpu)?;
+                        let name = self.import_names[idx].clone();
+                        self.call_import(&name, &mut cpu)?;
                         cpu.pc = cpu.x(30);
                     } else if !self.is_guest_pc(next) {
                         if next >= pengudroid_arm64::memory::HOST_ACCESS_MIN {
@@ -1513,7 +1576,7 @@ impl Runtime {
 
     fn call_jni(&mut self, index: u32, cpu: &mut Cpu) -> Result<(), String> {
         let env = cpu.x(0);
-        if std::env::var_os("PENGUDROID_ARM64_TRACE_JNI").is_some() {
+        if trace_jni() {
             eprintln!("[pengudroid-arm64] jni enter slot {index} x1=0x{:x} x2=0x{:x} x3=0x{:x}", cpu.x(1), cpu.x(2), cpu.x(3));
         }
         let a = [cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5), cpu.x(6)];
@@ -1536,7 +1599,7 @@ impl Runtime {
                 let (r, _) = self.host_invoke(self.host_jni(index)?, &[env], &[]);
                 ret = r;
             }
-            21 | 22 | 23 | 24 | 25 | 31 | 226 | 227 => {
+            21 | 22 | 23 | 24 | 25 | 26 | 31 | 226 | 227 => {
                 let (r, _) = self.host_invoke(self.host_jni(index)?, &[env, a[0]], &[]);
                 ret = r;
             }
@@ -1629,8 +1692,12 @@ impl Runtime {
                 }
                 ret = r;
             }
-            191..=198 => { // Set<Primitive>ArrayRegion: copy guest buf to host scratch
-                let elem = [1usize, 1, 2, 2, 4, 8, 4, 8][(index - 191) as usize];
+            191..=198 => { // Release<Primitive>ArrayElements
+                let (r, _) = self.host_invoke(self.host_jni(index)?, &[env, a[0], a[1], a[2]], &[]);
+                ret = r;
+            }
+            207..=214 => { // Set<Primitive>ArrayRegion: copy guest buf to host scratch
+                let elem = [1usize, 1, 2, 2, 4, 8, 4, 8][(index - 207) as usize];
                 let len = a[2] as usize;
                 let scratch = if a[3] != 0 { self.guest_bytes(a[3], len * elem) } else { vec![0u8; len * elem] };
                 let (r, _) = self.host_invoke(self.host_jni(index)?, &[env, a[0], a[1], a[2], scratch.as_ptr() as u64], &[]);
@@ -2753,6 +2820,9 @@ impl Runtime {
 
     fn other_not_done_exists(&mut self) -> bool {
         let cur = self.current_tid;
+        if cur != 1 {
+            return true;
+        }
         self.guest_threads.values().any(|t| !t.done && t.handle != 0 && {
             // compare by tid via handle encoding: handle = base | tid
             (t.handle & 0xFFFF_FFFF) != cur
@@ -2797,6 +2867,7 @@ impl Runtime {
                 self.cond_table.get(cond).copied().unwrap_or(0) > 0 && !self.mutex_table.contains_key(mux)
             }
             BlockedState::Futex(addr) => self.futex_table.get(addr).copied().unwrap_or(0) > 0,
+            BlockedState::SleepUntil(deadline) => std::time::Instant::now() >= *deadline,
         }
     }
 
@@ -2805,30 +2876,64 @@ impl Runtime {
             return false;
         }
         let cur = self.current_tid;
+        let mut ring: Vec<u64> = Vec::with_capacity(self.guest_threads.len() + 1);
+        ring.push(1);
+        let mut guest_tids: Vec<u64> = self.guest_threads.keys().copied().collect();
+        guest_tids.sort_unstable();
+        ring.extend(guest_tids);
+        let start = ring.iter().position(|&t| t == cur).map(|i| i + 1).unwrap_or(0);
         let mut candidate: Option<(u64, BlockedState)> = None;
-        let mut tids: Vec<u64> = self.guest_threads.keys().cloned().collect();
-        tids.sort_unstable();
-        for tid in &tids {
-            if *tid == cur { continue; }
-            let t = &self.guest_threads[tid];
-            if t.done { continue; }
-            if self.blocked_wakeable(*tid, &t.blocked) {
-                candidate = Some((*tid, t.blocked.clone()));
-                break;
+        let mut earliest_sleep: Option<(u64, std::time::Instant)> = None;
+        for offset in 0..ring.len() {
+            let tid = ring[(start + offset) % ring.len()];
+            if tid == cur { continue; }
+            if tid == 1 {
+                let st = self.main_blocked.clone();
+                if self.blocked_wakeable(1, &st) {
+                    candidate = Some((1, st));
+                    break;
+                }
+                if let BlockedState::SleepUntil(d) = st {
+                    if earliest_sleep.map(|(_, e)| d < e).unwrap_or(true) {
+                        earliest_sleep = Some((1, d));
+                    }
+                }
+            } else if let Some(t) = self.guest_threads.get(&tid) {
+                if t.done { continue; }
+                if self.blocked_wakeable(tid, &t.blocked) {
+                    candidate = Some((tid, t.blocked.clone()));
+                    break;
+                }
+                if let BlockedState::SleepUntil(d) = t.blocked {
+                    if earliest_sleep.map(|(_, e)| d < e).unwrap_or(true) {
+                        earliest_sleep = Some((tid, d));
+                    }
+                }
             }
         }
-        if candidate.is_none() && cur != 1 {
-            if self.blocked_wakeable(1, &self.main_blocked.clone()) {
-                candidate = Some((1, self.main_blocked.clone()));
+        if candidate.is_none() {
+            if let Some((tid, deadline)) = earliest_sleep {
+                let cur_sleeping = if cur == 1 {
+                    matches!(self.main_blocked, BlockedState::SleepUntil(_))
+                } else {
+                    self.guest_threads.get(&cur).map(|t| matches!(t.blocked, BlockedState::SleepUntil(_))).unwrap_or(false)
+                };
+                if cur_sleeping {
+                    let now = std::time::Instant::now();
+                    if deadline > now {
+                        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(20)));
+                    }
+                    candidate = Some((tid, BlockedState::SleepUntil(deadline)));
+                }
             }
         }
         let Some((next_tid, wake)) = candidate else { return false; };
-        if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
+        if trace_exit() {
             eprintln!("[exit-trace] switch tid {cur} -> {next_tid} wake={wake:?}");
         }
         // Save current context.
         if cur == 1 {
-            if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
+            if trace_exit() {
                 eprintln!("[exit-trace] save main pc=0x{:x} x30=0x{:x}", cpu.pc, cpu.x(30));
             }
             self.main_ctx = Some(cpu.clone());
@@ -2863,15 +2968,16 @@ impl Runtime {
                     *c = c.saturating_sub(1);
                 }
             }
+            BlockedState::SleepUntil(_) => {}
         }
         // Load next context.
         if next_tid == 1 {
             if let Some(saved) = self.main_ctx.take() {
-                if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
+                if trace_exit() {
                     eprintln!("[exit-trace] load main pc=0x{:x} x30=0x{:x} x0={}", saved.pc, saved.x(30), saved.x(0));
                 }
                 *cpu = saved;
-            } else if std::env::var_os("PENGUDROID_TRACE_EXIT").is_some() {
+            } else if trace_exit() {
                 eprintln!("[exit-trace] load main but main_ctx was None! cpu.pc=0x{:x}", cpu.pc);
             }
             self.main_blocked = BlockedState::Runnable;
@@ -3477,41 +3583,58 @@ impl Runtime {
                 cpu.set_x(0, found);
             }
             "nanosleep" => {
-                if self.other_not_done_exists() {
-                    self.yield_requested = true;
-                    cpu.set_x(0, 0);
-                    return Ok(());
-                }
                 let req = gpr[0];
                 let rem = gpr[1];
                 let sec = self.memory.read_u64(req).unwrap_or(0) as i64;
                 let nsec = self.memory.read_u64(req + 8).unwrap_or(0) as i64;
                 let dur = std::time::Duration::new(sec.max(0) as u64, nsec.clamp(0, 999_999_999) as u32);
-                std::thread::sleep(dur.min(std::time::Duration::from_secs(3600)));
                 if rem != 0 {
                     let _ = self.memory.write_u64(rem, 0);
                     let _ = self.memory.write_u64(rem + 8, 0);
                 }
+                if self.other_not_done_exists() && self.sched_can_switch() && !dur.is_zero() {
+                    self.set_blocked_current(BlockedState::SleepUntil(std::time::Instant::now() + dur.min(std::time::Duration::from_secs(60))));
+                    cpu.set_x(0, 0);
+                    return Ok(());
+                }
+                if self.other_not_done_exists() {
+                    self.yield_requested = true;
+                    cpu.set_x(0, 0);
+                    return Ok(());
+                }
+                std::thread::sleep(dur.min(std::time::Duration::from_secs(3600)));
                 cpu.set_x(0, 0);
             }
             "usleep" => {
+                let usec = gpr[0] as u64;
+                let dur = std::time::Duration::from_micros(usec.min(3_600_000_000));
+                if self.other_not_done_exists() && self.sched_can_switch() && usec > 0 {
+                    self.set_blocked_current(BlockedState::SleepUntil(std::time::Instant::now() + dur.min(std::time::Duration::from_secs(60))));
+                    cpu.set_x(0, 0);
+                    return Ok(());
+                }
                 if self.other_not_done_exists() {
                     self.yield_requested = true;
                     cpu.set_x(0, 0);
                     return Ok(());
                 }
-                let usec = gpr[0] as u64;
-                std::thread::sleep(std::time::Duration::from_micros(usec.min(3_600_000_000)));
+                std::thread::sleep(dur);
                 cpu.set_x(0, 0);
             }
             "sleep" => {
+                let secs = gpr[0] as u64;
+                let dur = std::time::Duration::from_secs(secs.min(3600));
+                if self.other_not_done_exists() && self.sched_can_switch() && secs > 0 {
+                    self.set_blocked_current(BlockedState::SleepUntil(std::time::Instant::now() + dur.min(std::time::Duration::from_secs(60))));
+                    cpu.set_x(0, 0);
+                    return Ok(());
+                }
                 if self.other_not_done_exists() {
                     self.yield_requested = true;
                     cpu.set_x(0, 0);
                     return Ok(());
                 }
-                let secs = gpr[0] as u64;
-                std::thread::sleep(std::time::Duration::from_secs(secs.min(3600)));
+                std::thread::sleep(dur);
                 cpu.set_x(0, 0);
             }
             "pipe" | "pipe2" => {
@@ -3751,12 +3874,12 @@ impl Runtime {
                 };
                 cpu.set_v_d(0, r.to_bits());
             }
-            "sinf" | "cosf" | "tanf" | "asinf" | "acosf" | "atanf" | "expf" | "logf" | "sqrtf" | "floorf" | "ceilf" => {
+            "sinf" | "cosf" | "tanf" | "asinf" | "acosf" | "atanf" | "expf" | "exp2f" | "logf" | "log2f" | "sqrtf" | "floorf" | "ceilf" => {
                 let x = f32::from_bits(vec[0] as u32);
                 let r = match name {
                     "sinf" => x.sin(), "cosf" => x.cos(), "tanf" => x.tan(),
                     "asinf" => x.asin(), "acosf" => x.acos(), "atanf" => x.atan(),
-                    "expf" => x.exp(), "logf" => x.ln(), "sqrtf" => x.sqrt(),
+                    "expf" => x.exp(), "exp2f" => x.exp2(), "logf" => x.ln(), "log2f" => x.log2(), "sqrtf" => x.sqrt(),
                     "floorf" => x.floor(), "ceilf" => x.ceil(), _ => 0.0,
                 };
                 cpu.set_v_s(0, r.to_bits());
@@ -3785,6 +3908,75 @@ impl Runtime {
                 let _ = self.memory.write_u64(arg(0, cpu) + 8, now.subsec_micros() as u64);
                 cpu.set_x(0, 0);
             }
+            "pthread_attr_init" | "pthread_attr_destroy"
+            | "pthread_attr_setdetachstate" | "pthread_attr_setstacksize"
+            | "pthread_attr_setschedpolicy" | "pthread_attr_setschedparam"
+            | "pthread_cond_init" | "setpriority" | "freelocale" => {
+                cpu.set_x(0, 0);
+            }
+            "pthread_attr_getdetachstate" => {
+                if gpr[1] != 0 { let _ = self.memory.write_u32(gpr[1], 0); }
+                cpu.set_x(0, 0);
+            }
+            "pthread_attr_getstacksize" => {
+                if gpr[1] != 0 { let _ = self.memory.write_u64(gpr[1], STACK_SIZE); }
+                cpu.set_x(0, 0);
+            }
+            "newlocale" | "uselocale" => {
+                // Return a non-null synthetic locale handle ("C" locale).
+                cpu.set_x(0, 1);
+            }
+            "mbtowc" => {
+                let pwc = gpr[0];
+                let s = gpr[1];
+                let n = gpr[2] as usize;
+                if s == 0 {
+                    cpu.set_x(0, 0);
+                } else if n == 0 {
+                    cpu.set_x(0, u64::MAX); // -1
+                } else {
+                    let b = self.memory.read_u8(s).unwrap_or(0);
+                    if pwc != 0 { let _ = self.memory.write_u32(pwc, b as u32); }
+                    cpu.set_x(0, if b == 0 { 0 } else { 1 });
+                }
+            }
+            "ldexp" => {
+                let x = f64::from_bits(vec[0] as u64);
+                let exp = gpr[0] as i32;
+                let r = x * 2.0_f64.powi(exp);
+                cpu.set_v_d(0, r.to_bits());
+            }
+            "ldexpf" => {
+                let x = f32::from_bits(vec[0] as u32);
+                let exp = gpr[0] as i32;
+                let r = x * 2.0_f32.powi(exp);
+                cpu.set_v_s(0, r.to_bits());
+            }
+            "time" => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if gpr[0] != 0 {
+                    let _ = self.memory.write_u64(gpr[0], secs);
+                }
+                cpu.set_x(0, secs);
+            }
+            "strerror_r" => {
+                let buf = gpr[1];
+                let buflen = gpr[2] as usize;
+                let msg = format!("error {}\0", gpr[0] as i32);
+                if buf != 0 && buflen > 0 {
+                    let n = msg.len().min(buflen);
+                    let _ = self.memory.write_bytes(buf, &msg.as_bytes()[..n]);
+                    if n == buflen {
+                        let _ = self.memory.write_u8(buf + (buflen - 1) as u64, 0);
+                    }
+                }
+                cpu.set_x(0, 0);
+            }
+            "__ctype_get_mb_cur_max" => cpu.set_x(0, 1),
+            "gettid" => cpu.set_x(0, self.current_tid + 1000),
             "getpid" => cpu.set_x(0, std::process::id() as u64),
             "getenv" => {
                 let key = self.read_guest_cstr(arg(0, cpu), 256);
@@ -3864,7 +4056,12 @@ impl Runtime {
                 if self.host_libs.contains_key(&handle) {
                     let known = crate::gl_signatures::gl_signature(&name).is_some()
                         || host_dlsym(&name).is_some()
-                        || host_egl_get_proc_address(&name).is_some();
+                        || host_egl_get_proc_address(&name).is_some()
+                        || name.starts_with("AAsset")
+                        || name.starts_with("ANativeWindow_")
+                        || name.starts_with("AConfiguration_")
+                        || name.starts_with("ALooper_")
+                        || name.starts_with("AChoreographer_");
                     cpu.set_x(0, if known { self.import_stub(&name) } else { 0 });
                     return Ok(());
                 }

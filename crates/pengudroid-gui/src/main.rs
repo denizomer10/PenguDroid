@@ -66,9 +66,6 @@ fn main() -> Result<(), slint::PlatformError> {
         registry: Registry::load(), running: HashMap::new(), stopping: HashSet::new(), events, sender, runtime_busy: false,
     }));
     refresh(&ui, &state.borrow());
-    if runner::should_prepare_runtime() && runner::sysroot().is_none() {
-        prepare_runtime(&ui, Rc::clone(&state));
-    }
     let editor = Rc::new(RefCell::new(None::<KeymapWindow>));
 
     // Installation (including manifest inspection) is performed on a worker.
@@ -90,14 +87,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak(); let state = Rc::clone(&state);
         ui.on_launch_requested(move |index| {
             let Some(ui) = weak.upgrade() else { return };
-            if state.borrow().runtime_busy {
-                ui.set_status("Android runtime setup is still running…".into());
-                return;
-            }
-            if runner::should_prepare_runtime() && runner::sysroot().is_none() {
-                prepare_runtime(&ui, Rc::clone(&state));
-                return;
-            }
             let mut state = state.borrow_mut();
             let Some(entry) = state.registry.get(index as usize).cloned() else { return };
             if state.running.contains_key(&entry.package) || state.stopping.contains(&entry.package) { return; }

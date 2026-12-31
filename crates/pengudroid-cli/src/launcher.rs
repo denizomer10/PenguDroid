@@ -6,8 +6,9 @@
 //!
 //! * **native** — an x86_64 `NativeActivity` app. Its own `libmain.so` runs on
 //!   the host GPU through the shim, no Java runtime involved.
-//! * **art** — a Java application. ART is started from an extracted Android
-//!   system tree and the APK's DEX files are put on the system class path.
+//! * **pengu** — a Java/DEX application executed directly by PenguDroid's own
+//!   DexVM (`pengudroid-dexvm`) and in-process ARM64 bridge, with no Android
+//!   system image or ART required.
 //!
 //! The choice does not depend on the graphics vendor: everything goes through
 //! the host's EGL/Vulkan, so NVIDIA, AMD and Intel drivers are handled the same.
@@ -21,7 +22,6 @@ use crate::apk::{self, ApkInfo};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Native,
-    Art,
     Pengu,
 }
 
@@ -29,7 +29,6 @@ impl Backend {
     fn name(self) -> &'static str {
         match self {
             Backend::Native => "native",
-            Backend::Art => "art",
             Backend::Pengu => "pengu",
         }
     }
@@ -44,8 +43,8 @@ pub struct Plan {
 /// Decide which backend can actually run `apk`.
 ///
 /// `native` wins whenever the APK ships an x86_64 `NativeActivity` payload,
-/// because that path needs no Java runtime at all. Otherwise the presence of
-/// `classes.dex` means ART is the only option.
+/// because that path needs no Java runtime at all. Otherwise `pengu` runs the
+/// APK's DEX bytecode through `pengudroid-dexvm` without any Android system image.
 pub fn plan(apk_path: &str) -> Result<(ApkInfo, Plan), String> {
     let path = std::path::Path::new(apk_path);
     if crate::bundle::is_bundle(path) {
@@ -72,18 +71,14 @@ pub fn plan(apk_path: &str) -> Result<(ApkInfo, Plan), String> {
             },
         ))
     } else if has_dex {
-        // Native libraries alone do not make an app runnable without ART: the
-        // Java entry point still has to exist. Only a NativeActivity payload
-        // (`lib/<abi>/libmain.so` + the NativeActivity manifest entry) can skip
-        // the Java runtime.
         Ok((
             info,
             Plan {
-                backend: Backend::Art,
+                backend: Backend::Pengu,
                 reason: if has_x86_64_lib {
-                    "x86_64 libraries but no NativeActivity entry point".into()
+                    "x86_64 libraries via DexVM (pengudroid-dexvm)".into()
                 } else {
-                    "DEX only, needs the Android runtime".into()
+                    "DEX runtime via DexVM (pengudroid-dexvm); no Android system image".into()
                 },
             },
         ))
@@ -122,9 +117,9 @@ fn plan_bundle(path: &std::path::Path) -> Result<(ApkInfo, Plan), String> {
         Ok((
             info,
             Plan {
-                backend: Backend::Art,
+                backend: Backend::Pengu,
                 reason: format!(
-                    "bundle is {}-only; ART plus an ARM translator is required",
+                    "bundle is {}-only; DexVM + built-in ARM64 bridge",
                     b.abis.join("/")
                 ),
             },
@@ -133,11 +128,11 @@ fn plan_bundle(path: &std::path::Path) -> Result<(ApkInfo, Plan), String> {
         Ok((
             info,
             Plan {
-                backend: Backend::Art,
+                backend: Backend::Pengu,
                 reason: if host_lib {
-                    format!("bundle has {host} libraries but no NativeActivity entry point")
+                    format!("bundle has {host} libraries via DexVM (pengudroid-dexvm)")
                 } else {
-                    "DEX only, needs the Android runtime".into()
+                    "DEX runtime via DexVM (pengudroid-dexvm); no Android system image".into()
                 },
             },
         ))
@@ -265,69 +260,10 @@ pub fn create_prefix(prefix: &Path, package: &str) -> Result<Vec<(String, String
     Ok(out)
 }
 
-/// The ART runtime to use: `--sysroot`, else `$PENGUDROID_ART_SYSROOT`, else the
-/// per-user cache / in-checkout tree. `--sysroot` is an override, not a requirement.
-fn art_sysroot(explicit: Option<&str>) -> Option<PathBuf> {
-    // Absolute, because the guest runs with the app's asset directory as its
-    // working directory: a relative `--sysroot` would resolve against that.
-    let absolute = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
-    if let Some(p) = explicit {
-        return Some(absolute(PathBuf::from(p)));
-    }
-    if let Some(p) = std::env::var_os("PENGUDROID_ART_SYSROOT") {
-        return Some(absolute(PathBuf::from(p)));
-    }
-    crate::runtime::locate()
-}
-
-/// Ask once, on a terminal, before spending a gigabyte of bandwidth. Anything
-/// non-interactive (the desktop app, scripts, CI) gets instructions instead of
-/// a prompt it could never answer.
-fn offer_runtime_install() -> Option<PathBuf> {
-    if std::env::var_os("PENGUDROID_AUTO_RUNTIME").is_some_and(|v| v == "0") {
-        return None;
-    }
-    // Local/bundled modules need neither network consent nor an interactive
-    // terminal. This also enables first launch from a desktop or daemon.
-    if crate::runtime::module_store().is_some() {
-        return match crate::runtime::provision(false) {
-            Ok(tree) => Some(tree),
-            Err(error) => {
-                eprintln!("pengudroid launch: {error}");
-                None
-            }
-        };
-    }
-    use std::io::{IsTerminal, Write};
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return None;
-    }
-    eprint!(
-        "pengudroid launch: no Android runtime found. Download the pinned API-37 runtime now \
-         (one time, ~1 GiB)? [y/N] "
-    );
-    let _ = std::io::stderr().flush();
-    let mut answer = String::new();
-    if std::io::stdin().read_line(&mut answer).is_err() {
-        return None;
-    }
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "e" | "evet") {
-        return None;
-    }
-    match crate::runtime::provision(true) {
-        Ok(tree) => Some(tree),
-        Err(error) => {
-            eprintln!("pengudroid launch: {error}");
-            None
-        }
-    }
-}
-
 /// `pengudroid launch <app.apk> [options]`
 pub fn launch(args: &[String]) -> i32 {
     let mut apk_path: Option<String> = None;
     let mut prefix_arg: Option<String> = None;
-    let mut sysroot_arg: Option<String> = None;
     let mut backend_arg: Option<String> = None;
     let mut component: Option<String> = None;
     let mut width: Option<u32> = None;
@@ -338,7 +274,6 @@ pub fn launch(args: &[String]) -> i32 {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--prefix" => prefix_arg = it.next().cloned(),
-            "--runtime" | "--sysroot" => sysroot_arg = it.next().cloned(),
             "--backend" => backend_arg = it.next().cloned(),
             "--component" => component = it.next().cloned(),
             "--width" => match it.next().and_then(|v| v.parse().ok()) {
@@ -375,8 +310,8 @@ pub fn launch(args: &[String]) -> i32 {
     }
     let Some(apk_path) = apk_path else {
         eprintln!(
-            "usage: pengudroid launch <app.apk> [--backend auto|native|art|pengu] [--prefix DIR] \
-             [--sysroot DIR] [--width PX] [--height PX] [--density DPI] [-- ARGS]"
+            "usage: pengudroid launch <app.apk> [--backend auto|native|pengu] [--prefix DIR] \
+             [--width PX] [--height PX] [--density DPI] [-- ARGS]"
         );
         return 2;
     };
@@ -392,18 +327,17 @@ pub fn launch(args: &[String]) -> i32 {
     let backend = match backend_arg.as_deref().or(backend_default.as_deref()) {
         None | Some("auto") => planned.backend,
         Some("native") => Backend::Native,
-        Some("art") => Backend::Art,
         Some("pengu") => Backend::Pengu,
+        Some("art") => {
+            eprintln!("pengudroid launch: the legacy ART/Android system backend has been removed; use --backend pengu or native");
+            return 2;
+        }
         Some(other) => {
             eprintln!("pengudroid launch: unknown backend {other}");
             return 2;
         }
     };
-
-    if backend == Backend::Art && std::env::var("PENGUDROID_INDEPENDENT").as_deref() == Ok("1") {
-        eprintln!("pengudroid: this independent build excludes ART/framework runtime setup; choose --backend pengu or native");
-        return 2;
-    }
+    let _ = (density, &app_args);
 
     let prefix = prefix_arg
         .map(PathBuf::from)
@@ -496,7 +430,7 @@ pub fn launch(args: &[String]) -> i32 {
     if bundle_selected_abi.as_deref() == Some("armeabi-v7a") {
         eprintln!(
             "pengudroid launch: {} only ships 32-bit armeabi-v7a libraries; \
-             PenguDroid's runtime and Berberis translator require 64-bit arm64-v8a or x86_64",
+             PenguDroid's own ARM64 translation layer requires 64-bit arm64-v8a or x86_64",
             info.package
         );
         return 1;
@@ -515,223 +449,6 @@ pub fn launch(args: &[String]) -> i32 {
             }
             if let Some(h) = height {
                 cmd.arg("--height").arg(h.to_string());
-            }
-            apply_env(&mut cmd, &env);
-            if let Some(dir) = asset_root(&app_path, &prefix, &split_paths) {
-                cmd.current_dir(dir);
-            }
-            run_child(cmd)
-        }
-        Backend::Art => {
-            let Some(sysroot) = art_sysroot(sysroot_arg.as_deref()).or_else(offer_runtime_install) else {
-                eprintln!(
-                    "pengudroid launch: this app needs ART; run `pengudroid runtime --download` \
-                     once, pass --sysroot <dir>, or set PENGUDROID_ART_SYSROOT"
-                );
-                return 1;
-            };
-            if let Err(error) = crate::runner::ensure_daemon(&pengudroid_proto::default_socket_path()) {
-                eprintln!("pengudroid launch: {error}");
-                return 1;
-            }
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap_or_default());
-            cmd.arg("art-test")
-                .arg("--runtime")
-                .arg(&sysroot)
-                .arg("--classpath")
-                .arg(&app_path);
-            for split in &split_paths {
-                cmd.arg("--classpath").arg(split);
-            }
-            // `<uses-library>` jars (`org.apache.http.legacy`): the APK is on
-            // the system class loader's path, so its classes resolve their
-            // references there and the jars have to be on the same path.
-            for lib in &info.uses_libraries {
-                let jar = std::path::Path::new(&sysroot).join("system/framework").join(format!("{lib}.jar"));
-                if jar.is_file() {
-                    cmd.arg("--classpath").arg(&jar);
-                }
-            }
-            // The guest geometry is one decision for the whole tree, so it is
-            // passed to the ART launcher rather than set piecemeal here.
-            if let Some(w) = width {
-                cmd.arg("--width").arg(w.to_string());
-            }
-            if let Some(h) = height {
-                cmd.arg("--height").arg(h.to_string());
-            }
-            if let Some(d) = density {
-                cmd.arg("--density").arg(d.to_string());
-            }
-            // The framework's JNI natives live in libandroid_runtime.so and
-            // are registered by calling every exported `register_*` entry
-            // point, which is what app_process does. libhwui.so registers the
-            // renderer's natives (`ThreadedRenderer`, `RenderNode`), without
-            // which hardware drawing cannot start.
-            cmd.arg("--register-natives")
-                .arg("libandroid_runtime.so,libhwui.so");
-            // An Activity has no `main(String[])`; the closest honest entry
-            // point is the app_process one, `ActivityThread.main`, which is
-            // what a device's zygote calls for every app. `--component` only
-            // picks *which* activity the host launches, never the entry point.
-            let main = "android.app.ActivityThread".to_string();
-            // With `--bind-app` the host plays the part `system_server` plays on
-            // a device: it calls `handleBindApplication` and then
-            // `handleLaunchActivity` for the manifest's launcher activity. That
-            // is the only path that reaches `ViewRootImpl.performTraversals` and
-            // therefore the only one that draws.
-            // `--component` overrides only the initial activity. Later activity
-            // transitions still need the hosted framework lifecycle.
-            let activity = component
-                .clone()
-                .or_else(|| info.main_activity_name().map(|s| s.to_string()));
-            // The display is created in the orientation the activity asks
-            // for: a landscape-only game must not be laid out on a portrait
-            // panel. `PENGUDROID_DISPLAY=WxH` picks an exact size, and an
-            // explicit `PENGUDROID_SURFACE_W`/`_H` pair is left alone.
-            if std::env::var_os(crate::display::SURFACE_W_ENV).is_none()
-                && std::env::var_os(crate::display::SURFACE_H_ENV).is_none()
-            {
-                let orientation = activity
-                    .as_deref()
-                    .and_then(|name| info.screen_orientation(&info.resolve(name)));
-                let requested = std::env::var(crate::display::DISPLAY_ENV).ok();
-                let geometry = match crate::display::choose(requested.as_deref(), orientation) {
-                    Ok(geometry) => geometry,
-                    Err(e) => {
-                        eprintln!("pengudroid launch: {e}");
-                        return 2;
-                    }
-                };
-                println!(
-                    "  display : {}x{} ({})",
-                    geometry.width,
-                    geometry.height,
-                    if requested.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                        crate::display::DISPLAY_ENV
-                    } else if geometry.is_landscape() {
-                        "the activity is landscape-only"
-                    } else {
-                        "portrait default"
-                    }
-                );
-                cmd.env(crate::display::SURFACE_W_ENV, geometry.width.to_string());
-                cmd.env(crate::display::SURFACE_H_ENV, geometry.height.to_string());
-            }
-            if let Some(activity) = &activity {
-                cmd.arg("--bind-app");
-                cmd.env("PENGUDROID_LAUNCH_ACTIVITY", activity);
-                println!("  activity: {activity}");
-            } else {
-                println!(
-                    "  note    : no launcher activity in the manifest; starting via \
-                     ActivityThread.main"
-                );
-            }
-            // The prefix overrides the guest's `HOME`, so the keymap for this
-            // package has to be resolved against the host's configuration now
-            // and passed through (the GUI writes the same path).
-            cmd.env(
-                "PENGUDROID_KEYMAP_PATH",
-                pengudroid_input::keymap::keymap_path(&info.package),
-            );
-            // Export MangoHud configuration to the guest runtime when enabled.
-            if std::env::var_os("MANGOHUD").is_none()
-                && std::env::var("PENGUDROID_FPS_METER").is_ok_and(|v| v == "1" || v == "true")
-            {
-                cmd.env("MANGOHUD", "1");
-            }
-            if std::env::var_os("MANGOHUD_CONFIG").is_none() {
-                cmd.env("MANGOHUD_CONFIG", "fps,frametime,gpu_stats,position=top-left");
-            }
-            // Same for app data: resolved against the host's HOME, before the
-            // prefix replaces it, so data persists across launches and prefixes.
-            if std::env::var_os("PENGUDROID_DATA_ROOT").is_none() {
-                if let Some(root) = app_data_dir(&info.package).parent() {
-                    cmd.env("PENGUDROID_DATA_ROOT", root);
-                }
-            }
-            cmd.arg("--main").arg(main);
-            // Enable the ARM64 translator whenever explicitly requested via
-            // `PENGUDROID_NATIVE_BRIDGE_LIB` OR automatically when launching an
-            // ARM64-only app (`arm64-v8a` without `x86_64`) and an installed
-            // bridge tree (next to the exe or in the AppImage cache) is found.
-            let arm64_only = is_arm64_only_payload(
-                bundle_selected_abi.as_deref(),
-                &app_path,
-                &split_paths,
-            );
-            let use_bridge = needs_native_bridge(&std::iter::once(app_path.clone()).chain(split_paths.iter().cloned()).collect::<Vec<_>>());
-            if !use_bridge { cmd.env_remove("PENGUDROID_NATIVE_BRIDGE_LIB"); }
-            let explicit_bridge = std::env::var("PENGUDROID_NATIVE_BRIDGE_LIB").ok().filter(|_| use_bridge);
-            let bridge_setup = if let Some(explicit) = explicit_bridge {
-                let path = PathBuf::from(&explicit);
-                let dir = if path.is_dir() {
-                    path.clone()
-                } else {
-                    path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone())
-                };
-                let guest = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT")
-                    .map(PathBuf::from)
-                    .or_else(|| guest_root_for_bridge(&dir));
-                Some((path, dir, guest))
-            } else if arm64_only {
-                find_arm64_bridge_dir().map(|(dir, guest)| (dir.clone(), dir, guest))
-            } else {
-                None
-            };
-            if let Some((bridge_arg, bridge_dir, guest_root)) = bridge_setup {
-                cmd.arg("--bridge-lib").arg(&bridge_arg);
-                let name = std::env::var("PENGUDROID_NATIVE_BRIDGE_NAME")
-                    .unwrap_or_else(|_| "libberberis_arm64.so".to_string());
-                cmd.arg("--native-bridge").arg(name);
-                cmd.arg("--init-bridge").arg(pengudroid_nativebridge::ARM64_ISA);
-                cmd.arg("--xmx").arg("128m");
-                if std::env::var_os("PENGUDROID_NATIVE_BRIDGE_LIB").is_none() {
-                    cmd.env("PENGUDROID_NATIVE_BRIDGE_LIB", &bridge_arg);
-                }
-                if std::env::var_os("PENGUDROID_GL_FORWARDERS").is_none()
-                    && bridge_dir.join("libEGL.so").exists()
-                {
-                    cmd.env("PENGUDROID_GL_FORWARDERS", &bridge_dir);
-                }
-                if std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT").is_none() {
-                    if let Some(root) = guest_root {
-                        cmd.env("PENGUDROID_ARM64_GUEST_ROOT", root);
-                    }
-                }
-                if std::env::var_os("PENGUDROID_BRIDGE_TLS").is_none() {
-                    cmd.env("PENGUDROID_BRIDGE_TLS", "1");
-                }
-                if std::env::var_os("BERBERIS_FLAGS").is_none() {
-                    cmd.env("BERBERIS_FLAGS", "glibc-host-thread-id-handoff");
-                }
-                if std::env::var_os("BERBERIS_MODE").is_none() {
-                    cmd.env("BERBERIS_MODE", "two-gear");
-                }
-                if std::env::var_os("PENGUDROID_GLESHIM").is_none() {
-                    if let Some(g) = crate::nativelib::find_gleshim() {
-                        cmd.env("PENGUDROID_GLESHIM", g);
-                    }
-                }
-                println!("  bridge  : arm64 ({})", bridge_dir.display());
-            } else if arm64_only {
-                eprintln!(
-                    "  warning : ARM64-only payload detected, but libberberis_arm64.so was not found \
-                     (set PENGUDROID_NATIVE_BRIDGE_LIB)"
-                );
-            }
-            // The JIT crashes in `nterp_op_invoke_virtual` on this framework
-            // build, so the interpreter is the only working execution mode.
-            cmd.arg("--vm-option").arg("-Xint");
-            // Android 17 permits JNI initialization of a previously unset final
-            // static field only in a debuggable-at-init runtime. Native-compiled
-            // initializers (including Kotlin Companion objects) need this.
-            // This enables runtime semantics, not a JDWP listening endpoint.
-            cmd.arg("--vm-option").arg("-Xcompiler-option")
-                .arg("--vm-option").arg("--debuggable");
-            if !app_args.is_empty() {
-                cmd.arg("--").args(&app_args);
             }
             apply_env(&mut cmd, &env);
             if let Some(dir) = asset_root(&app_path, &prefix, &split_paths) {
@@ -781,7 +498,7 @@ fn bundle_abi(b: &crate::bundle::Bundle, backend: Backend) -> Option<String> {
                 Some(b.abis[0].clone())
             }
         }
-        Backend::Art | Backend::Pengu => {
+        Backend::Pengu => {
             // Prefer the host ABI when the bundle has it. An ARM-only bundle has
             // no x86_64 split, so pick the architecture the native bridge can
             // translate: arm64-v8a before armeabi-v7a. Falling back to
@@ -825,37 +542,6 @@ fn is_arm64_only_payload(
     has_arm64 && !has_x86_64
 }
 
-/// Find the companion `guest-arm64` sysroot tree next to an installed bridge directory.
-fn guest_root_for_bridge(bridge_dir: &Path) -> Option<PathBuf> {
-    for anc in bridge_dir.ancestors().take(5) {
-        for rel in ["share/pengudroid/guest-arm64", "guest-arm64"] {
-            let candidate = anc.join(rel);
-            if candidate.join("pengudroid-runtime.json").is_file()
-                || candidate.join("system/bin/arm64/app_process64").is_file()
-            {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-    {
-        if let Ok(entries) = std::fs::read_dir(cache.join("pengudroid/appimage")) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("usr/share/pengudroid/guest-arm64"))
-                .filter(|d| d.join("system/bin/arm64/app_process64").is_file())
-                .collect();
-            dirs.sort();
-            if let Some(d) = dirs.into_iter().next() {
-                return Some(d);
-            }
-        }
-    }
-    None
-}
-
 /// Prefer PenguDroid's own Rust ARM64 bridge when it has been built beside the CLI.
 fn find_own_arm64_bridge() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PENGUDROID_OWN_ARM64_BRIDGE") {
@@ -871,69 +557,6 @@ fn find_own_arm64_bridge() -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Discover an installed ARM64 native-bridge directory (`libberberis_arm64.so`)
-/// next to the running binary or inside the cached AppImage tree.
-fn find_arm64_bridge_dir() -> Option<(PathBuf, Option<PathBuf>)> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(explicit) = std::env::var_os("PENGUDROID_NATIVE_BRIDGE_LIB") {
-        let dir = PathBuf::from(explicit);
-        if dir.join("libberberis_arm64.so").is_file() {
-            let guest = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT").map(PathBuf::from)
-                .or_else(|| guest_root_for_bridge(&dir));
-            return Some((dir, guest));
-        }
-        // An explicit path is authoritative. Never select an unrelated cache.
-        return None;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("../lib/pengudroid/bridge"));
-            candidates.push(dir.join("bridge"));
-        }
-    }
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-    {
-        if let Ok(entries) = std::fs::read_dir(cache.join("pengudroid/appimage")) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("usr/lib/pengudroid/bridge"))
-                .collect();
-            dirs.sort_by_key(|d| {
-                let has_vk = d.join("libberberis_proxy_libvulkan.so").is_file();
-                let mtime = std::fs::metadata(d)
-                    .and_then(|m| m.modified())
-                    .ok();
-                (std::cmp::Reverse(has_vk), std::cmp::Reverse(mtime))
-            });
-            candidates.extend(dirs);
-        }
-    }
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    {
-        candidates.push(data.join("pengudroid/bridge"));
-    }
-    candidates.push(PathBuf::from("/usr/lib/pengudroid/bridge"));
-
-    let mut fallback: Option<(PathBuf, Option<PathBuf>)> = None;
-    for dir in candidates {
-        if dir.join("libberberis_arm64.so").is_file() {
-            let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
-            let guest = guest_root_for_bridge(&canon);
-            if canon.join("libberberis_proxy_libvulkan.so").is_file() {
-                return Some((canon, guest));
-            }
-            if fallback.is_none() {
-                fallback = Some((canon, guest));
-            }
-        }
-    }
-    fallback
 }
 
 fn apply_env(cmd: &mut std::process::Command, env: &[(String, String)]) {
@@ -1046,78 +669,10 @@ fn prepare_pengu_process(info: &ApkInfo, prefix: &Path) -> Option<i32> {
         if !preloads.is_empty() {
             cmd.env("LD_PRELOAD", preloads.join(":"));
         }
-        if let Some((bridge_dir, guest_root)) = find_arm64_bridge_dir() {
-            let staged_bridge = prefix.join("code_cache/bridge");
-            let _ = std::fs::create_dir_all(&staged_bridge);
-            if let Ok(entries) = std::fs::read_dir(&bridge_dir) {
-                for ent in entries.flatten() {
-                    let p = ent.path();
-                    if p.is_file() && !ent.file_name().to_string_lossy().starts_with("libpengudroid_") {
-                        let dst = staged_bridge.join(ent.file_name());
-                        if !dst.is_file() {
-                            if let Ok(raw) = std::fs::read(&p) {
-                                if let Ok(stripped) = pengudroid_elf::strip_android_versions(&raw) {
-                                    let _ = std::fs::write(&dst, stripped);
-                                    continue;
-                                }
-                            }
-                            let _ = std::fs::copy(&p, &dst);
-                        }
-                    }
-                }
-            }
-            if let Some(gleshim) = crate::nativelib::find_gleshim() {
-                let link = staged_bridge.join("libpengudroid_gleshim.so");
-                let _ = std::fs::remove_file(&link);
-                let _ = std::os::unix::fs::symlink(&gleshim, &link);
-            }
-            if let Some(vkshim) = crate::nativelib::find_vkshim() {
-                let link = staged_bridge.join("libpengudroid_vkshim.so");
-                let _ = std::fs::remove_file(&link);
-                let _ = std::os::unix::fs::symlink(&vkshim, &link);
-            }
-            let dst_vk = staged_bridge.join("libvulkan.so");
-            if !dst_vk.is_file() {
-                let mut vk_candidates: Vec<PathBuf> = Vec::new();
-                for anc in bridge_dir.ancestors().take(5) {
-                    vk_candidates.push(anc.join("share/pengudroid/guest-arm64/native/lib64/libvulkan.so"));
-                    vk_candidates.push(anc.join("guest-arm64/native/lib64/libvulkan.so"));
-                }
-                if let Some(ref gr) = guest_root {
-                    vk_candidates.push(gr.join("native/lib64/libvulkan.so"));
-                }
-                if let Some(guest_vk) = vk_candidates.into_iter().find(|p| p.is_file()) {
-                    if let Ok(raw) = std::fs::read(&guest_vk) {
-                        if let Ok(stripped) = pengudroid_elf::strip_android_versions(&raw) {
-                            let _ = std::fs::write(&dst_vk, stripped);
-                        } else {
-                            let _ = std::fs::copy(&guest_vk, &dst_vk);
-                        }
-                    }
-                }
-            }
-            lib_paths.insert(0, staged_bridge.to_string_lossy().into_owned());
-            cmd.env("PENGUDROID_NATIVE_BRIDGE_LIB", &staged_bridge);
-            if let Some(gr) = guest_root {
-                if std::env::var_os(pengudroid_runtime::ENV).is_none() {
-                    let manifest = gr.join("pengudroid-runtime.json");
-                    if manifest.is_file() {
-                        cmd.env(pengudroid_runtime::ENV, manifest);
-                    }
-                }
-                cmd.env("PENGUDROID_ARM64_GUEST_ROOT", gr);
-            }
-        }
-        if let Some(support) = std::env::var_os("PENGUDROID_BRIDGE_SUPPORT") {
-            lib_paths.push(support.to_string_lossy().into_owned());
-        }
         if let Some(prev) = std::env::var_os("LD_LIBRARY_PATH") {
             lib_paths.push(prev.to_string_lossy().into_owned());
         }
         cmd.env("LD_LIBRARY_PATH", lib_paths.join(":"));
-        cmd.env("PENGUDROID_BRIDGE_TLS", "1");
-        cmd.env("BERBERIS_FLAGS", "glibc-host-thread-id-handoff");
-        cmd.env("BERBERIS_MODE", "lite-translate-or-interpret");
         return Some(run_child(cmd));
     }
 
@@ -1172,13 +727,7 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
             .map(|mut d| d.any(|e| e.ok().is_some_and(|f| f.path().extension().and_then(|x| x.to_str()) == Some("so"))))
             .unwrap_or(false);
     if x86_count == 0 && has_arm64 {
-        let own_bridge = find_own_arm64_bridge();
-        let external = if own_bridge.is_none() { find_arm64_bridge_dir() } else { None };
-        if let Some(open_path) = own_bridge.or_else(|| external.map(|(bridge_dir, _guest_root)| {
-            let staged_bridge = prefix.join("code_cache/bridge");
-            let bridge_so = staged_bridge.join("libberberis_arm64.so");
-            if bridge_so.is_file() { bridge_so } else { bridge_dir.join("libberberis_arm64.so") }
-        })) {
+        if let Some(open_path) = find_own_arm64_bridge() {
             let cache_dir = prefix.join("code_cache");
             let staged_bridge = cache_dir.join("bridge");
             let _ = std::fs::create_dir_all(&staged_bridge);
@@ -1543,7 +1092,6 @@ mod tests {
     #[test]
     fn backend_names_are_stable() {
         assert_eq!(Backend::Native.name(), "native");
-        assert_eq!(Backend::Art.name(), "art");
         assert_eq!(Backend::Pengu.name(), "pengu");
     }
 }

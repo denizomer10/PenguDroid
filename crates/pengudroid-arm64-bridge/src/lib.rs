@@ -1,10 +1,9 @@
 //! PenguDroid's own ARM64 native bridge.
 //!
 //! Exports the standard Android `NativeBridgeItf` table (version 8) so the existing
-//! `pengudroid-nativebridge` client and DexVM native loader can drive it without any
-//! external Berberis/Digitalis binary. Guest libraries are executed by
-//! `pengudroid-arm64`; host-callable entries are produced by the x86_64 trampoline
-//! generator in [`trampoline`].
+//! `pengudroid-nativebridge` client and DexVM native loader drive it directly.
+//! Guest libraries are executed by `pengudroid-arm64`; host-callable entries
+//! are produced by the x86_64 trampoline generator in [`trampoline`].
 
 #![allow(non_snake_case)]
 

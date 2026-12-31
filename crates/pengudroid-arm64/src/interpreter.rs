@@ -139,8 +139,27 @@ pub fn step<H: Hooks + ?Sized>(
     hooks.on_instruction(cpu, pc, instr);
     cpu.pc = pc.wrapping_add(4);
 
-    // Load/store patterns are disjoint from the data-processing classes by
-    // encoding bits and dominate hot loops (e.g. inflate), so try them first.
+    // Fast O(1) top-level ARMv8-A encoding-group dispatch on op0 = bits[28:25].
+    // Falls through cleanly on None so no instruction can ever be misrouted.
+    match (instr >> 25) & 0xF {
+        0b1000 | 0b1001 => {
+            if let Some(res) = exec_dp_immediate(cpu, pc, instr) { return res; }
+        }
+        0b1010 | 0b1011 => {
+            if let Some(res) = exec_branch_system(cpu, memory, hooks, pc, instr) { return res; }
+        }
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            if let Some(res) = exec_load_store(cpu, memory, pc, instr) { return res; }
+        }
+        0b0101 | 0b1101 => {
+            if let Some(res) = exec_dp_register(cpu, pc, instr) { return res; }
+        }
+        0b0111 | 0b1111 => {
+            if let Some(res) = exec_fp_simd(cpu, memory, pc, instr) { return res; }
+            if let Some(res) = exec_load_store(cpu, memory, pc, instr) { return res; }
+        }
+        _ => {}
+    }
     if let Some(res) = exec_load_store(cpu, memory, pc, instr) {
         return res;
     }
@@ -2835,6 +2854,34 @@ fn exec_vector_by_element(
         // Integer by-element / other forms not implemented yet.
         return Some(Err(Fault::unsupported(pc, instr, format!("unsupported vector-by-element opcode {opcode:#x} U=1"))));
     }
+    if u == 0 && matches!(opcode, 0x0 | 0x4 | 0x8) {
+        // Integer MLA (0x0), MLS (0x4), MUL (0x8) vector by indexed element.
+        let (eb, rmi, idx) = match size {
+            1 => (16u32, bits(instr, 19, 16), ((h as u32) << 2) | ((l as u32) << 1) | bit(instr, 20)),
+            2 => (32u32, bits(instr, 20, 16), ((h as u32) << 1) | l as u32),
+            _ => return Some(Err(Fault::unsupported(pc, instr, format!("unsupported integer vector-by-element size {size}")))),
+        };
+        let width_bits = if q { 128u32 } else { 64u32 };
+        let lanes = width_bits / eb;
+        let mask = (1u64 << eb) - 1;
+        let a = cpu.get_v_q(rn);
+        let d = cpu.get_v_q(rd);
+        let e = get_lane(cpu.get_v_q(rmi), idx, eb);
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            let x = get_lane(a, lane, eb);
+            let prod = x.wrapping_mul(e);
+            let r = match opcode {
+                0x8 => prod,
+                0x0 => get_lane(d, lane, eb).wrapping_add(prod),
+                0x4 => get_lane(d, lane, eb).wrapping_sub(prod),
+                _ => unreachable!(),
+            };
+            set_lane(&mut out, lane, eb, r & mask);
+        }
+        cpu.set_v_q(rd, out);
+        return Some(Ok(Step::Continue));
+    }
     let (elem_bits, index) = match size {
         2 => (32u32, ((h as u32) << 1) | l as u32),
         3 => (64u32, h as u32),
@@ -2907,11 +2954,31 @@ fn exec_vector_shift_immediate(
     let rd = bits(instr, 4, 0);
     let a = cpu.get_v_q(rn);
     let width_bits = if q { 128u32 } else { 64u32 };
+    let rshift = (2 * elem_bits) - ((immh << 3) | immb);
+    let mask = if elem_bits == 64 { u64::MAX } else { (1u64 << elem_bits) - 1 };
+    let lanes = width_bits / elem_bits;
     match opcode {
+        0x00 | 0x02 => {
+            // SSHR/USHR (0x00) and SSRA/USRA (0x02): shift every lane right (signed/unsigned).
+            let accumulate = opcode == 0x02;
+            let dst_prev = if accumulate { cpu.get_v_q(rd) } else { 0u128 };
+            let mut out = 0u128;
+            for lane in 0..lanes {
+                let x = get_lane(a, lane, elem_bits);
+                let r = if u == 0 {
+                    let s = sign_extend_bits(x, elem_bits) as i64;
+                    if rshift >= 64 { (s >> 63) as u64 } else { (s >> rshift) as u64 }
+                } else {
+                    if rshift >= 64 { 0 } else { (x & mask) >> rshift }
+                };
+                let v = if accumulate { get_lane(dst_prev, lane, elem_bits).wrapping_add(r) } else { r };
+                set_lane(&mut out, lane, elem_bits, v & mask);
+            }
+            cpu.set_v_q(rd, out);
+            Some(Ok(Step::Continue))
+        }
         0x0A => {
             // SHL (immediate): shift every lane left.
-            let lanes = width_bits / elem_bits;
-            let mask = if elem_bits == 64 { u64::MAX } else { (1u64 << elem_bits) - 1 };
             let mut out = 0u128;
             for lane in 0..lanes {
                 let x = get_lane(a, lane, elem_bits);
@@ -2939,6 +3006,86 @@ fn exec_vector_shift_immediate(
             }
             cpu.set_v_q(rd, out);
             Some(Ok(Step::Continue))
+        }
+        0x1C => {
+            // SCVTF / UCVTF (vector, fixed-point).
+            let scale = (1u128 << rshift) as f64;
+            let mut out = 0u128;
+            match elem_bits {
+                32 => {
+                    for lane in 0..lanes {
+                        let x = get_lane(a, lane, 32) as u32;
+                        let f = if u == 0 {
+                            (x as i32 as f64 / scale) as f32
+                        } else {
+                            (x as f64 / scale) as f32
+                        };
+                        set_lane(&mut out, lane, 32, f.to_bits() as u64);
+                    }
+                    cpu.set_v_q(rd, out);
+                    Some(Ok(Step::Continue))
+                }
+                64 => {
+                    for lane in 0..lanes {
+                        let x = get_lane(a, lane, 64);
+                        let f = if u == 0 {
+                            x as i64 as f64 / scale
+                        } else {
+                            x as f64 / scale
+                        };
+                        set_lane(&mut out, lane, 64, f.to_bits());
+                    }
+                    cpu.set_v_q(rd, out);
+                    Some(Ok(Step::Continue))
+                }
+                _ => None,
+            }
+        }
+        0x1F => {
+            // FCVTZS / FCVTZU (vector, fixed-point, round toward zero, saturating).
+            let scale = (1u128 << rshift) as f64;
+            let mut out = 0u128;
+            match elem_bits {
+                32 => {
+                    for lane in 0..lanes {
+                        let x = f32::from_bits(get_lane(a, lane, 32) as u32) as f64;
+                        let scaled = x * scale;
+                        let r = if u == 0 {
+                            if scaled.is_nan() { 0i32 as u32 }
+                            else if scaled >= i32::MAX as f64 { i32::MAX as u32 }
+                            else if scaled <= i32::MIN as f64 { i32::MIN as u32 }
+                            else { scaled.trunc() as i32 as u32 }
+                        } else {
+                            if scaled.is_nan() || scaled <= 0.0 { 0u32 }
+                            else if scaled >= u32::MAX as f64 { u32::MAX }
+                            else { scaled.trunc() as u32 }
+                        };
+                        set_lane(&mut out, lane, 32, r as u64);
+                    }
+                    cpu.set_v_q(rd, out);
+                    Some(Ok(Step::Continue))
+                }
+                64 => {
+                    for lane in 0..lanes {
+                        let x = f64::from_bits(get_lane(a, lane, 64));
+                        let scaled = x * scale;
+                        let r = if u == 0 {
+                            if scaled.is_nan() { 0i64 as u64 }
+                            else if scaled >= i64::MAX as f64 { i64::MAX as u64 }
+                            else if scaled <= i64::MIN as f64 { i64::MIN as u64 }
+                            else { scaled.trunc() as i64 as u64 }
+                        } else {
+                            if scaled.is_nan() || scaled <= 0.0 { 0u64 }
+                            else if scaled >= u64::MAX as f64 { u64::MAX }
+                            else { scaled.trunc() as u64 }
+                        };
+                        set_lane(&mut out, lane, 64, r);
+                    }
+                    cpu.set_v_q(rd, out);
+                    Some(Ok(Step::Continue))
+                }
+                _ => None,
+            }
         }
         _ => {
             let _ = pc;
@@ -3492,18 +3639,42 @@ fn exec_vector_two_reg_misc(
             cpu.set_v_q(rd, out);
             Some(Ok(Step::Continue))
         }
-        0x12 if u == 0 => {
-            // XTN / XTN2: narrow each source element to the low half width.
-            if size == 0 {
-                return Some(Err(Fault::unsupported(pc, instr, "XTN size 0 unsupported")));
+        0x12 | 0x14 => {
+            // XTN/XTN2 (U=0, 0x12), SQXTUN/SQXTUN2 (U=1, 0x12),
+            // SQXTN/SQXTN2 (U=0, 0x14), UQXTN/UQXTN2 (U=1, 0x14).
+            if size >= 3 {
+                return Some(Err(Fault::unsupported(pc, instr, "XTN/SQXTN size 3 unsupported")));
             }
-            let src_bits = 8u32 << size;
-            let dst_bits = src_bits / 2;
-            let lanes = if q { width_bits / dst_bits } else { width_bits / dst_bits };
-            let mut out = 0u128;
+            let dst_bits = 8u32 << size;
+            let src_bits = dst_bits * 2;
+            let lanes = 128 / src_bits;
+            let mut out = if q { cpu.get_v_q(rd) & u64::MAX as u128 } else { 0u128 };
+            let dst_offset = if q { lanes } else { 0 };
+            let dst_smax = (1i128 << (dst_bits - 1)) - 1;
+            let dst_smin = -(1i128 << (dst_bits - 1));
+            let dst_umax = (1u128 << dst_bits) - 1;
+            let dst_mask = (1u64 << dst_bits) - 1;
             for lane in 0..lanes {
                 let x = get_lane(a, lane, src_bits);
-                set_lane(&mut out, lane, dst_bits, x);
+                let r = match (opcode, u) {
+                    (0x12, 0) => x & dst_mask, // XTN
+                    (0x12, 1) => {
+                        // SQXTUN: signed source -> unsigned narrow, saturating
+                        let sx = sign_extend_bits(x, src_bits) as i64 as i128;
+                        sx.clamp(0, dst_umax as i128) as u64
+                    }
+                    (0x14, 0) => {
+                        // SQXTN: signed source -> signed narrow, saturating
+                        let sx = sign_extend_bits(x, src_bits) as i64 as i128;
+                        (sx.clamp(dst_smin, dst_smax) as i64 as u64) & dst_mask
+                    }
+                    (0x14, 1) => {
+                        // UQXTN: unsigned source -> unsigned narrow, saturating
+                        (x as u128).min(dst_umax) as u64
+                    }
+                    _ => unreachable!(),
+                };
+                set_lane(&mut out, dst_offset + lane, dst_bits, r);
             }
             cpu.set_v_q(rd, out);
             Some(Ok(Step::Continue))

@@ -101,7 +101,6 @@ mod codec2;
     target_arch = "x86_64",
     target_pointer_width = "64"
 ))]
-mod bridge_exec;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",

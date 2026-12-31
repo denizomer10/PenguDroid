@@ -1,11 +1,11 @@
 //! Starting and stopping an app.
 //!
 //! The GUI does not reimplement the launch path: it runs `pengudroid launch`,
-//! which already knows about the sysroot, the ART backend and the Wayland
-//! session. Keeping one launcher means the GUI and the CLI cannot drift.
+//! which executes apps on DexVM (`pengudroid-dexvm`) or the native runner and
+//! owns the Wayland session. Keeping one launcher means the GUI and the CLI
+//! cannot drift.
 
 use crate::registry::{pengudroid_binary, Entry};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 /// An owned launcher and its dedicated process group. Keeping Child lets us
@@ -26,9 +26,6 @@ impl RunningApp {
             .map_err(|e| e.to_string())?;
         let mut cmd = Command::new(pengudroid_binary());
         cmd.arg("launch").arg(&entry.apk);
-        if !using_pengu_backend() {
-            if let Some(sysroot) = sysroot() { cmd.arg("--runtime").arg(sysroot); }
-        }
         launch_preferences(&mut cmd, fps, keymapper);
         cmd.env("PENGUDROID_APP_LABEL", &entry.label)
             .stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -85,71 +82,9 @@ fn launch_preferences(cmd: &mut Command, fps: bool, keymapper: bool) {
     }
 }
 
-/// Whether first-run setup has an offline store or explicit download opt-in.
-fn using_pengu_backend() -> bool {
-    std::env::var("PENGUDROID_BACKEND").as_deref() == Ok("pengu")
-        || std::env::var("PENGUDROID_INDEPENDENT").as_deref() == Ok("1")
-}
-
+/// DexVM is the only Java runtime; no legacy Android system runtime is fetched.
 pub fn should_prepare_runtime() -> bool {
-    if using_pengu_backend() { return false; }
-    if std::env::var("PENGUDROID_AUTO_RUNTIME").as_deref() == Ok("0") {
-        return false;
-    }
-    std::env::var("PENGUDROID_AUTO_RUNTIME").as_deref() == Ok("1") || has_component_store()
-}
-
-fn has_component_store() -> bool {
-    if std::env::var_os("PENGUDROID_RUNTIME_MODULES").is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-    std::env::current_exe().ok().and_then(|path| {
-        path.parent().map(|dir| dir.join("../share/pengudroid/runtime-modules/runtime-modules.json"))
-    }).is_some_and(|manifest| manifest.is_file())
-}
-
-/// The Android tree to run against.
-///
-/// `PENGUDROID_ART_SYSROOT`/`PENGUDROID_SYSROOT` win, then the in-repo tree, then
-/// the per-user locations — including the runtime cache that `pengudroid
-/// runtime` fills, so the desktop app never asks the user for a path.
-pub fn sysroot() -> Option<PathBuf> {
-    for name in ["PENGUDROID_RUNTIME", "PENGUDROID_ART_SYSROOT", "PENGUDROID_SYSROOT"] {
-        if let Some(explicit) = std::env::var_os(name) {
-            let path = PathBuf::from(explicit);
-            if path.exists() {
-                return Some(path);
-            }
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(".toolchain/sysroot-android17"));
-    }
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        let cache = PathBuf::from(cache);
-        candidates.insert(0, cache.join("pengudroid/runtime/android17-x86_64-modular"));
-        candidates.insert(0, cache.join("pengudroid/runtime/android17-x86_64-modular-current"));
-        candidates.push(cache.join("pengudroid/runtime/android17-x86_64"));
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        if std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).is_none() {
-            candidates.insert(0, PathBuf::from(&home).join(".cache/pengudroid/runtime/android17-x86_64-modular"));
-            candidates.insert(0, PathBuf::from(&home).join(".cache/pengudroid/runtime/android17-x86_64-modular-current"));
-        }
-        candidates.push(
-            PathBuf::from(&home).join(".cache/pengudroid/runtime/android17-x86_64"),
-        );
-        candidates.push(PathBuf::from(&home).join(".local/share/pengudroid/sysroot"));
-    }
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        candidates.push(PathBuf::from(data).join("pengudroid/sysroot"));
-    }
-    let prefer_components = has_component_store();
-    candidates.into_iter().find(|p| {
-        p.is_dir() && (!prefer_components || p.join("pengudroid-runtime.json").is_file()) && (!(p.ends_with("android17-x86_64-modular") || p.ends_with("android17-x86_64-modular-current"))
-            || p.join("pengudroid-modular-runtime.json").is_file())
-    })
+    false
 }
 
 #[cfg(test)]

@@ -421,22 +421,12 @@ pub fn nativelib(args: &[String]) -> i32 {
         }
         ld_path.push_str(&dir.display().to_string());
     }
-    if let Some(root) = &na.sysroot {
-        match crate::sysroot::stage_libraries(root) {
-            Ok(dir) => {
-                if !ld_path.is_empty() {
-                    ld_path.push(':');
-                }
-                ld_path.push_str(&dir.display().to_string());
-            }
-            Err(e) => {
-                eprintln!("pengudroid: {e}");
-                return 1;
-            }
-        }
+    if let Some(_root) = &na.sysroot {
+        eprintln!("pengudroid: legacy Android sysroot staging has been removed");
+        return 1;
     }
     cmd.env("LD_PRELOAD", &shim)
-        .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
+        .env("LD_LIBRARY_PATH", crate::host_library_path(&ld_path))
         .env("PENGUDROID_SUPPRESS_DESTRUCTORS", if na.suppress_destructors { "1" } else { "0" });
     if na.dlclose {
         cmd.env("PENGUDROID_DLCLOSE", "1");
@@ -636,7 +626,7 @@ fn run_apk(na: &NativeArgs) -> i32 {
             .arg("__dlopen")
             .arg(target)
             .env("LD_PRELOAD", &shim)
-            .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
+            .env("LD_LIBRARY_PATH", crate::host_library_path(&ld_path))
             .env("PENGUDROID_SUPPRESS_DESTRUCTORS", "1")
             .output();
         match output {

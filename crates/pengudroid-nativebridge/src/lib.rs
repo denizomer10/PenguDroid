@@ -5,7 +5,7 @@
 //! loads that table and uses it to run native code for an instruction set the
 //! device cannot execute directly. PenguDroid uses the same contract to run
 //! ARM64 Android libraries on x86_64 — the translation itself lives in the
-//! bridge (`libberberis_arm64.so`, the Digitalis ARM64 tree), not here.
+//! bridge (`libpengudroid_arm64_bridge.so`), not here.
 //!
 //! This crate owns exactly one thing: the ABI. It exists so no other part of
 //! PenguDroid hard-codes vtable indices, restates call signatures, or guesses

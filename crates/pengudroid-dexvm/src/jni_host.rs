@@ -262,11 +262,17 @@ pub fn jni_env_ptr() -> *mut c_void {
         t[173] = jni_get_object_array_element as *const () as usize;
         t[174] = jni_set_object_array_element as *const () as usize;
         t[176] = jni_new_byte_array as *const () as usize;
+        t[178] = jni_new_short_array as *const () as usize;
         t[179] = jni_new_int_array as *const () as usize;
         t[184] = jni_get_byte_array_elements as *const () as usize;
+        t[186] = jni_get_short_array_elements as *const () as usize;
         t[187] = jni_get_int_array_elements as *const () as usize;
         t[192] = jni_release_byte_array_elements as *const () as usize;
+        t[194] = jni_release_short_array_elements as *const () as usize;
         t[195] = jni_release_int_array_elements as *const () as usize;
+        t[208] = jni_set_byte_array_region as *const () as usize;
+        t[210] = jni_set_short_array_region as *const () as usize;
+        t[211] = jni_set_int_array_region as *const () as usize;
         t[215] = jni_register_natives as *const () as usize;
         t[216] = jni_unregister_natives as *const () as usize;
         t[217] = jni_monitor_enter as *const () as usize;
@@ -999,6 +1005,13 @@ unsafe extern "C" fn jni_set_object_array_element(
     }
 }
 
+unsafe extern "C" fn jni_new_short_array(_env: *mut c_void, len: c_int) -> *mut c_void {
+    let mut st = jni_state().lock().unwrap();
+    st.heap
+        .new_array("[S", len.max(0) as usize)
+        .unwrap_or(0) as *mut c_void
+}
+
 unsafe extern "C" fn jni_new_int_array(_env: *mut c_void, len: c_int) -> *mut c_void {
     let mut st = jni_state().lock().unwrap();
     st.heap
@@ -1031,6 +1044,91 @@ unsafe extern "C" fn jni_get_int_array_elements(
             ..
         }) => v.as_mut_ptr(),
         _ => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn jni_get_short_array_elements(
+    _env: *mut c_void,
+    arr: *mut c_void,
+    is_copy: *mut u8,
+) -> *mut i16 {
+    if !is_copy.is_null() {
+        *is_copy = 0;
+    }
+    if arr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut st = jni_state().lock().unwrap();
+    match st.heap.get_mut(arr as ObjId) {
+        Some(HeapObject::Array {
+            data: ArrayData::Short(v),
+            ..
+        }) => v.as_mut_ptr(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn jni_release_short_array_elements(
+    _env: *mut c_void,
+    _arr: *mut c_void,
+    _elems: *mut i16,
+    _mode: c_int,
+) {}
+
+unsafe extern "C" fn jni_set_byte_array_region(
+    _env: *mut c_void,
+    arr: *mut c_void,
+    start: c_int,
+    len: c_int,
+    buf: *const i8,
+) {
+    if arr.is_null() || buf.is_null() || start < 0 || len < 0 { return; }
+    let src = unsafe { std::slice::from_raw_parts(buf, len as usize) };
+    let mut st = jni_state().lock().unwrap();
+    if let Some(HeapObject::Array { data: ArrayData::Byte(v), .. }) = st.heap.get_mut(arr as ObjId) {
+        let s = start as usize;
+        if s <= v.len() {
+            let n = (len as usize).min(v.len() - s);
+            v[s..s + n].copy_from_slice(&src[..n]);
+        }
+    }
+}
+
+unsafe extern "C" fn jni_set_short_array_region(
+    _env: *mut c_void,
+    arr: *mut c_void,
+    start: c_int,
+    len: c_int,
+    buf: *const i16,
+) {
+    if arr.is_null() || buf.is_null() || start < 0 || len < 0 { return; }
+    let src = unsafe { std::slice::from_raw_parts(buf, len as usize) };
+    let mut st = jni_state().lock().unwrap();
+    if let Some(HeapObject::Array { data: ArrayData::Short(v), .. }) = st.heap.get_mut(arr as ObjId) {
+        let s = start as usize;
+        if s <= v.len() {
+            let n = (len as usize).min(v.len() - s);
+            v[s..s + n].copy_from_slice(&src[..n]);
+        }
+    }
+}
+
+unsafe extern "C" fn jni_set_int_array_region(
+    _env: *mut c_void,
+    arr: *mut c_void,
+    start: c_int,
+    len: c_int,
+    buf: *const c_int,
+) {
+    if arr.is_null() || buf.is_null() || start < 0 || len < 0 { return; }
+    let src = unsafe { std::slice::from_raw_parts(buf, len as usize) };
+    let mut st = jni_state().lock().unwrap();
+    if let Some(HeapObject::Array { data: ArrayData::Int(v), .. }) = st.heap.get_mut(arr as ObjId) {
+        let s = start as usize;
+        if s <= v.len() {
+            let n = (len as usize).min(v.len() - s);
+            v[s..s + n].copy_from_slice(&src[..n]);
+        }
     }
 }
 

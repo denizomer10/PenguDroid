@@ -1,13 +1,13 @@
 //! Android Vulkan WSI (`VK_KHR_android_surface` + DMA-BUF `VkSwapchainKHR`)
 //! shim on the host GPU for PenguDroid.
 //!
-//! Hosted Android apps (both x86_64 and ARM64 via Berberis) create a
+//! Hosted Android apps (both x86_64 and ARM64 via PenguDroid's bridge) create a
 //! `VkSurfaceKHR` from an `ANativeWindow*` using `vkCreateAndroidSurfaceKHR`
 //! and present frames via `vkCreateSwapchainKHR` / `vkQueuePresentKHR`.
 //! Linux's `libvulkan.so.1` does not implement `VK_KHR_android_surface`.
 //!
 //! This crate exports the Vulkan loader entry points needed by
-//! `libberberis_proxy_libvulkan.so` (and x86_64 apps):
+//! `libpengudroid_arm64_bridge.so` (and x86_64 apps):
 //! - Intercepts `vkEnumerateInstanceExtensionProperties` /
 //!   `vkEnumerateDeviceExtensionProperties` to advertise `VK_KHR_surface`,
 //!   `VK_KHR_android_surface`, and `VK_KHR_swapchain`.
