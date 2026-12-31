@@ -2501,7 +2501,7 @@ pub fn try_invoke_builtin(
             let id = heap.new_instance(cls);
             Ok(BuiltinResult::Handled(Value::Ref(Some(id))))
         }
-        ("Landroid/view/WindowManager;", "getDefaultDisplay")
+        ("Landroid/view/WindowManager;" | "Ljava/lang/Object;", "getDefaultDisplay")
         | ("Landroid/hardware/display/DisplayManager;", "getDisplay") => {
             let disp = heap.new_instance("Landroid/view/Display;");
             Ok(BuiltinResult::Handled(Value::Ref(Some(disp))))
@@ -5023,6 +5023,57 @@ pub fn try_invoke_builtin(
                 .and_then(|s| s.parse::<i32>().ok())
                 .unwrap_or(720);
             Ok(BuiltinResult::Handled(Value::Int(h)))
+        }
+        ("Ljava/util/Arrays;", "fill") => {
+            if args.len() == 4 {
+                if let Some(arr_id) = args[0].as_ref() {
+                    let from = args[1].as_int().ok().unwrap_or(0).max(0) as usize;
+                    let to = args[2].as_int().ok().unwrap_or(0).max(0) as usize;
+                    let val = args[3].as_ref();
+                    if let Some(HeapObject::Array { data: ArrayData::Object(v), .. }) = heap.get_mut(arr_id) {
+                        let end = to.min(v.len());
+                        for slot in v.iter_mut().take(end).skip(from.min(end)) {
+                            *slot = val;
+                        }
+                    }
+                }
+                return Ok(BuiltinResult::Handled(Value::Void));
+            }
+            Ok(BuiltinResult::NotBuiltin)
+        }
+        ("Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", "newUpdater") => {
+            let updater = heap.new_instance("Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;");
+            let field_name = args.get(2).and_then(|v| v.as_ref()).and_then(|id| heap.as_str(id)).unwrap_or("").to_string();
+            let field_s = heap.new_string(field_name);
+            if let Some(HeapObject::Instance { fields, .. }) = heap.get_mut(updater) {
+                fields.insert("field".into(), Value::Ref(Some(field_s)));
+            }
+            Ok(BuiltinResult::Handled(Value::Ref(Some(updater))))
+        }
+        ("Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", "set" | "lazySet") => {
+            let field_name = args.first().and_then(|v| v.as_ref()).and_then(|id| match heap.get(id) {
+                Some(HeapObject::Instance { fields, .. }) => fields.get("field").and_then(|f| f.as_ref()).and_then(|sid| heap.as_str(sid)).map(str::to_string),
+                _ => None,
+            });
+            if let (Some(name), Some(target_id), Some(val)) = (field_name, args.get(1).and_then(|v| v.as_ref()), args.get(2).cloned()) {
+                if let Some(HeapObject::Instance { fields, .. }) = heap.get_mut(target_id) {
+                    fields.insert(name, val);
+                }
+            }
+            Ok(BuiltinResult::Handled(Value::Void))
+        }
+        ("Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", "get") => {
+            let field_name = args.first().and_then(|v| v.as_ref()).and_then(|id| match heap.get(id) {
+                Some(HeapObject::Instance { fields, .. }) => fields.get("field").and_then(|f| f.as_ref()).and_then(|sid| heap.as_str(sid)).map(str::to_string),
+                _ => None,
+            });
+            let out = if let (Some(name), Some(target_id)) = (field_name, args.get(1).and_then(|v| v.as_ref())) {
+                match heap.get(target_id) {
+                    Some(HeapObject::Instance { fields, .. }) => fields.get(&name).cloned().unwrap_or(Value::Ref(None)),
+                    _ => Value::Ref(None),
+                }
+            } else { Value::Ref(None) };
+            Ok(BuiltinResult::Handled(out))
         }
         ("Ljava/lang/ref/ReferenceQueue;", "<init>") => Ok(BuiltinResult::Handled(Value::Void)),
         ("Ljava/lang/ref/ReferenceQueue;", "poll") => Ok(BuiltinResult::Handled(Value::Ref(None))),

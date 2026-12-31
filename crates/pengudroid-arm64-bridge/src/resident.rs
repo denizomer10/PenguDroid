@@ -1701,6 +1701,11 @@ impl Runtime {
                 let len = a[2] as usize;
                 let scratch = if a[3] != 0 { self.guest_bytes(a[3], len * elem) } else { vec![0u8; len * elem] };
                 let (r, _) = self.host_invoke(self.host_jni(index)?, &[env, a[0], a[1], a[2], scratch.as_ptr() as u64], &[]);
+                // Yield cooperative worker after uploading a PCM audio chunk so FMOD
+                // doesn't starve the main/render thread while AudioTrack.write is non-blocking.
+                if index == 210 && self.current_tid != 1 && self.sched_can_switch() {
+                    self.yield_requested = true;
+                }
                 ret = r;
             }
             199 => { // GetPrimitiveArrayCritical (host scratch would need release pairing; forward scalar buffer via guest copy)
@@ -3975,6 +3980,7 @@ impl Runtime {
                 }
                 cpu.set_x(0, 0);
             }
+            "sigsetjmp" | "setjmp" | "_setjmp" => cpu.set_x(0, 0),
             "__ctype_get_mb_cur_max" => cpu.set_x(0, 1),
             "gettid" => cpu.set_x(0, self.current_tid + 1000),
             "getpid" => cpu.set_x(0, std::process::id() as u64),
