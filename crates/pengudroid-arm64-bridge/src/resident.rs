@@ -179,12 +179,47 @@ fn host_egl_get_proc_address(name: &str) -> Option<u64> {
     if frame.ret_rax == 0 { None } else { Some(frame.ret_rax) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastImport {
+    Other,
+    MutexLock,
+    MutexUnlock,
+    ClockGettime,
+    Memcmp,
+    Memcpy,
+    Memset,
+    Strcmp,
+    Strlen,
+    Noop0,
+}
+
+impl FastImport {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "pthread_mutex_lock" => Self::MutexLock,
+            "pthread_mutex_unlock" => Self::MutexUnlock,
+            "clock_gettime" => Self::ClockGettime,
+            "memcmp" => Self::Memcmp,
+            "memcpy" | "memmove" | "__memcpy_chk" | "__memmove_chk" => Self::Memcpy,
+            "memset" | "__memset_chk" => Self::Memset,
+            "strcmp" => Self::Strcmp,
+            "strlen" => Self::Strlen,
+            "free" | "__cxa_atexit" | "__cxa_finalize" | "__cxa_thread_atexit"
+            | "__cxa_guard_release" | "__cxa_guard_abort" | "__cxa_end_catch"
+            | "pthread_mutex_init" | "pthread_mutex_destroy"
+            | "pthread_mutexattr_init" | "pthread_mutexattr_settype" | "pthread_mutexattr_destroy" => Self::Noop0,
+            _ => Self::Other,
+        }
+    }
+}
+
 pub struct Runtime {
     pub memory: GuestMemory,
     pub modules: Vec<Module>,
     symbols: HashMap<String, u64>,
     imports: HashMap<String, u64>,
     import_names: Vec<String>,
+    import_fast: Vec<FastImport>,
     warned: HashSet<String>,
     next_bias_index: u64,
     heap_next: u64,
@@ -472,6 +507,7 @@ impl Runtime {
             symbols: HashMap::new(),
             imports: HashMap::new(),
             import_names: Vec::new(),
+            import_fast: Vec::new(),
             warned: HashSet::new(),
             next_bias_index: 0,
             heap_next: HEAP_BASE,
@@ -622,6 +658,7 @@ impl Runtime {
             return *addr;
         }
         let addr = STUB_BASE + self.import_names.len() as u64 * 16;
+        self.import_fast.push(FastImport::from_name(name));
         self.import_names.push(name.to_string());
         self.imports.insert(name.to_string(), addr);
         addr
@@ -1625,8 +1662,98 @@ impl Runtime {
                         if trace_imports {
                             eprintln!("[pengudroid-arm64] import {}", self.import_names[idx]);
                         }
-                        let name = self.import_names[idx].clone();
-                        self.call_import(&name, &mut cpu)?;
+                        match self.import_fast.get(idx).copied().unwrap_or(FastImport::Other) {
+                            FastImport::MutexLock => {
+                                let m = cpu.x(0);
+                                let cur = self.current_tid;
+                                match self.mutex_table.get(&m).copied() {
+                                    None => { self.mutex_table.insert(m, (cur, 1)); }
+                                    Some((owner, count)) if owner == cur => { self.mutex_table.insert(m, (owner, count + 1)); }
+                                    Some(_) => { self.set_blocked_current(BlockedState::Mutex(m)); }
+                                }
+                                cpu.set_x(0, 0);
+                            }
+                            FastImport::MutexUnlock => {
+                                self.guest_mutex_unlock_current(cpu.x(0));
+                                cpu.set_x(0, 0);
+                            }
+                            FastImport::ClockGettime => {
+                                let clk_id = cpu.x(0) as i32;
+                                let tp = cpu.x(1);
+                                let dur = if clk_id == 0 {
+                                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+                                } else {
+                                    static MONO_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                                    MONO_START.get_or_init(std::time::Instant::now).elapsed()
+                                };
+                                let _ = self.memory.write_u64(tp, dur.as_secs());
+                                let _ = self.memory.write_u64(tp + 8, dur.subsec_nanos() as u64);
+                                cpu.set_x(0, 0);
+                            }
+                            FastImport::Memcmp => {
+                                let (a, b, len) = (cpu.x(0), cpu.x(1), cpu.x(2));
+                                let mut r = 0i32;
+                                for i in 0..len {
+                                    let ba = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
+                                    let bb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
+                                    if ba != bb { r = ba as i32 - bb as i32; break; }
+                                }
+                                cpu.set_x(0, r as i64 as u64);
+                            }
+                            FastImport::Memcpy => {
+                                let (dst, src, len) = (cpu.x(0), cpu.x(1), cpu.x(2) as usize);
+                                if len <= 256 {
+                                    let mut buf = [0u8; 256];
+                                    if self.memory.read_bytes(src, &mut buf[..len]).is_ok() {
+                                        let _ = self.memory.write_bytes(dst, &buf[..len]);
+                                    }
+                                } else if let Ok(bytes) = self.memory.read_slice(src, len) {
+                                    let _ = self.memory.write_bytes(dst, &bytes);
+                                }
+                                cpu.set_x(0, dst);
+                            }
+                            FastImport::Memset => {
+                                let (dst, val, mut len) = (cpu.x(0), cpu.x(1) as u8, cpu.x(2) as usize);
+                                let chunk = [val; 4096];
+                                let mut off = 0u64;
+                                while len > 0 {
+                                    let n = len.min(chunk.len());
+                                    let _ = self.memory.write_bytes(dst.wrapping_add(off), &chunk[..n]);
+                                    off += n as u64;
+                                    len -= n;
+                                }
+                                cpu.set_x(0, dst);
+                            }
+                            FastImport::Strcmp => {
+                                let (a, b) = (cpu.x(0), cpu.x(1));
+                                let mut r = 0i32;
+                                for i in 0u64..(1 << 16) {
+                                    let ca = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
+                                    let cb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
+                                    if ca != cb { r = ca as i32 - cb as i32; break; }
+                                    if ca == 0 { break; }
+                                }
+                                cpu.set_x(0, r as i64 as u64);
+                            }
+                            FastImport::Strlen => {
+                                let ptr = cpu.x(0);
+                                let mut len = 0u64;
+                                while len < (1 << 20) {
+                                    match self.memory.read_u8(ptr.wrapping_add(len)) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => len += 1,
+                                    }
+                                }
+                                cpu.set_x(0, len);
+                            }
+                            FastImport::Noop0 => {
+                                cpu.set_x(0, 0);
+                            }
+                            FastImport::Other => {
+                                let name = self.import_names[idx].clone();
+                                self.call_import(&name, &mut cpu)?;
+                            }
+                        }
                         cpu.pc = cpu.x(30);
                     } else if !self.is_guest_pc(next) {
                         if next >= pengudroid_arm64::memory::HOST_ACCESS_MIN {
