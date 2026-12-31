@@ -23,6 +23,8 @@ pub struct WorkerConfig {
     pub tls: u64,
     pub sentinel: u64,
     pub stub_base: u64,
+    pub java_vm: u64,
+    pub jni_env: u64,
     pub memory: GuestMemory,
     pub sync: Arc<SharedSync>,
     pub alloc: Arc<SharedAlloc>,
@@ -212,6 +214,10 @@ fn worker_dispatch_import(
         "sinf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).sin()),
         "cosf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).cos()),
         "tanf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).tan()),
+        "asinf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).asin()),
+        "acosf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).acos()),
+        "atanf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).atan()),
+        "atan2f" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).atan2(cpu.get_v_s_f32(1))),
         "sqrtf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).sqrt()),
         "floorf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).floor()),
         "ceilf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).ceil()),
@@ -339,6 +345,8 @@ pub fn spawn_worker(cfg: WorkerConfig) -> std::thread::JoinHandle<()> {
                 tls,
                 sentinel,
                 stub_base,
+                java_vm,
+                jni_env,
                 mut memory,
                 sync,
                 alloc,
@@ -376,9 +384,12 @@ pub fn spawn_worker(cfg: WorkerConfig) -> std::thread::JoinHandle<()> {
                     continue;
                 }
                 // FMOD/FMODStudio background threads call JavaVM::AttachCurrentThread / DetachCurrentThread
-                // at startup/shutdown via a host vtable pointer. Return JNI_OK (0) with a valid thread-local
-                // env slot so pure-audio workers never exit prematurely.
+                // and AudioTrack JNI slots via host vtable pointers. Write a valid `jni_env` pointer on
+                // AttachCurrentThread (x0 == java_vm) so subsequent `(*env)->...` loads never deref NULL.
                 if pc >= 0x4000_0000_0000 && pc < 0x8000_0000_0000 {
+                    if java_vm != 0 && cpu.x(0) == java_vm && cpu.x(1) != 0 && jni_env != 0 {
+                        let _ = memory.write_u64(cpu.x(1), jni_env);
+                    }
                     cpu.set_x(0, 0);
                     cpu.pc = cpu.x(30);
                     continue;

@@ -3403,10 +3403,9 @@ impl Runtime {
                 ((stack_base + stack_size) & !0xF, tls)
             }
         };
-        // Spawn real host OS threads for pure-compute background workers (libfmodstudio).
-        // libfmod AudioDeviceAndroid threads (0x1_2000_0000..) call Java AudioTrack JNI
-        // and stay on the main JNI thread until cross-thread JNI marshaling is added.
-        if multicore_enabled() && (0x1_4000_0000..0x1_6000_0000).contains(&entry) {
+        // Spawn real host OS threads for ALL FMOD/FMODStudio background workers
+        // (0x1_2000_0000..0x1_6000_0000) so tid=1 gets 100% of Core 0.
+        if multicore_enabled() && (0x1_2000_0000..0x1_6000_0000).contains(&entry) {
             let mut ranges = Vec::new();
             for m in &self.modules {
                 if m.unloaded { continue; }
@@ -3427,6 +3426,8 @@ impl Runtime {
                 tls,
                 sentinel: SENTINEL,
                 stub_base: STUB_BASE,
+                java_vm: self.java_vm,
+                jni_env: self.jni_env,
                 memory: self.memory.share(),
                 sync: std::sync::Arc::clone(&self.shared_sync),
                 alloc: std::sync::Arc::clone(&self.shared_alloc),
