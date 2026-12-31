@@ -1619,6 +1619,97 @@ impl Vm {
                         regs[aa] = eval_int_lit(op - 0xd8, regs[b].as_int().unwrap_or(0), lit);
                         pc += 2;
                     }
+                    0xfa => {
+                        // invoke-polymorphic (format 45cc: 4 code units)
+                        // A|G|op BBBB F|E|D|C HHHH
+                        let method_idx = insns[pc + 1] as usize;
+                        let count = (aa >> 4) & 0x0f;
+                        let reg_word = insns[pc + 2];
+                        let g = aa & 0x0f;
+                        let arg_regs = [
+                            (reg_word & 0x0f) as usize,
+                            ((reg_word >> 4) & 0x0f) as usize,
+                            ((reg_word >> 8) & 0x0f) as usize,
+                            ((reg_word >> 12) & 0x0f) as usize,
+                            g,
+                        ];
+                        let mut call_args = Vec::with_capacity(count);
+                        for &r in arg_regs.iter().take(count) {
+                            call_args.push(regs[r].clone());
+                        }
+                        if let Some(m) = self.dexes[dex_idx].methods.get(method_idx).cloned() {
+                            let res = self.invoke_method(&m.class_name, &m.name, &m.descriptor, &call_args, false)
+                                .map_err(OpErr::Fatal)?;
+                            last_result = res;
+                            if let Some(exc) = self.pending_exception.take() {
+                                return Err(OpErr::Thrown(exc));
+                            }
+                        } else {
+                            let exc = {
+                                let mut st = jni_state().lock().unwrap();
+                                st.heap.new_instance("Ljava/lang/UnsupportedOperationException;")
+                            };
+                            return Err(OpErr::Thrown(exc));
+                        }
+                        pc += 4;
+                    }
+                    0xfb => {
+                        // invoke-polymorphic/range (format 4rcc: 4 code units)
+                        // AA|op BBBB CCCC HHHH
+                        let method_idx = insns[pc + 1] as usize;
+                        let first = insns[pc + 2] as usize;
+                        let mut call_args = Vec::with_capacity(aa);
+                        for i in 0..aa {
+                            call_args.push(regs[first + i].clone());
+                        }
+                        if let Some(m) = self.dexes[dex_idx].methods.get(method_idx).cloned() {
+                            let res = self.invoke_method(&m.class_name, &m.name, &m.descriptor, &call_args, false)
+                                .map_err(OpErr::Fatal)?;
+                            last_result = res;
+                            if let Some(exc) = self.pending_exception.take() {
+                                return Err(OpErr::Thrown(exc));
+                            }
+                        } else {
+                            let exc = {
+                                let mut st = jni_state().lock().unwrap();
+                                st.heap.new_instance("Ljava/lang/UnsupportedOperationException;")
+                            };
+                            return Err(OpErr::Thrown(exc));
+                        }
+                        pc += 4;
+                    }
+                    0xfc | 0xfd => {
+                        // invoke-custom (35c) / invoke-custom/range (3rc): 3 code units.
+                        // Call-site bootstrap resolution is not populated for DEX 038+ lambdas yet;
+                        // throw BootstrapMethodError cleanly so catch handlers behave per spec.
+                        let _call_site_idx = insns[pc + 1] as usize;
+                        pc += 3;
+                        let exc = {
+                            let mut st = jni_state().lock().unwrap();
+                            st.heap.new_instance("Ljava/lang/BootstrapMethodError;")
+                        };
+                        return Err(OpErr::Thrown(exc));
+                    }
+                    0xfe => {
+                        // const-method-handle (format 21c: 2 code units)
+                        let _mh_idx = insns[pc + 1] as usize;
+                        let id = {
+                            let mut st = jni_state().lock().unwrap();
+                            st.heap.new_instance("Ljava/lang/invoke/MethodHandle;")
+                        };
+                        regs[aa] = Value::Ref(Some(id));
+                        pc += 2;
+                    }
+                    0xff => {
+                        // const-method-type (format 21c: 2 code units)
+                        let _proto_idx = insns[pc + 1] as usize;
+                        let id = {
+                            let mut st = jni_state().lock().unwrap();
+                            st.heap.new_instance("Ljava/lang/invoke/MethodType;")
+                        };
+                        regs[aa] = Value::Ref(Some(id));
+                        pc += 2;
+                    }
                     other => {
                         return Err(OpErr::Fatal(format!(
                             "unimplemented Dalvik opcode 0x{other:02x} at pc={op_pc}"
