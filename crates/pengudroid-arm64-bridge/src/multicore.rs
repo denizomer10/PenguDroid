@@ -153,6 +153,69 @@ fn worker_dispatch_import(
         "gettid" => {
             cpu.set_x(0, tid);
         }
+        "syscall" => {
+            let nr = x0;
+            let a1 = x1;
+            let a2 = cpu.x(2);
+            let a3 = cpu.x(3);
+            let a4 = cpu.x(4);
+            match nr {
+                // gettid (AArch64 nr = 178)
+                178 => cpu.set_x(0, tid),
+                // clock_gettime (AArch64 nr = 113)
+                113 => {
+                    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                    let rc = unsafe { libc::clock_gettime(a1 as i32, &mut ts) };
+                    if rc == 0 && a2 != 0 {
+                        let _ = mem.write_u64(a2, ts.tv_sec as u64);
+                        let _ = mem.write_u64(a2 + 8, ts.tv_nsec as u64);
+                    }
+                    cpu.set_x(0, rc as i64 as u64);
+                }
+                // futex (AArch64 nr = 98)
+                98 => {
+                    let op = (a2 as i32) & 0x7F;
+                    if op == 0 {
+                        // FUTEX_WAIT
+                        let cur = mem.read_u32(a1).unwrap_or(0);
+                        if cur != (a3 as u32) {
+                            cpu.set_x(0, (-11i64) as u64); // EAGAIN
+                        } else {
+                            let timeout = if a4 != 0 {
+                                let sec = mem.read_u64(a4).unwrap_or(0);
+                                let nsec = mem.read_u64(a4 + 8).unwrap_or(0);
+                                Some(Duration::new(sec, nsec as u32).min(Duration::from_millis(20)))
+                            } else {
+                                Some(Duration::from_millis(20))
+                            };
+                            let rc = sync.futex_wait(a1, timeout);
+                            cpu.set_x(0, if rc == 0 { 0 } else { (-110i64) as u64 });
+                        }
+                    } else if op == 1 {
+                        // FUTEX_WAKE
+                        let n = (a3 as u64).max(1);
+                        sync.futex_wake(a1, n);
+                        cpu.set_x(0, n);
+                    } else {
+                        cpu.set_x(0, 0);
+                    }
+                }
+                _ => cpu.set_x(0, 0),
+            }
+        }
+        "expf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).exp()),
+        "exp2f" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).exp2()),
+        "logf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).ln()),
+        "log2f" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).log2()),
+        "log10f" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).log10()),
+        "powf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).powf(cpu.get_v_s_f32(1))),
+        "sinf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).sin()),
+        "cosf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).cos()),
+        "tanf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).tan()),
+        "sqrtf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).sqrt()),
+        "floorf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).floor()),
+        "ceilf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).ceil()),
+        "fmodf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0) % cpu.get_v_s_f32(1)),
         "sem_init" => {
             if x0 != 0 {
                 let _ = mem.write_u32(x0, x2 as u32);
