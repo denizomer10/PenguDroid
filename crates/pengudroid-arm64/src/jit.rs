@@ -19,6 +19,7 @@ const CODE_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB executable slab
 
 const REGS_OFF: i32 = std::mem::offset_of!(Cpu, regs) as i32;
 const SP_OFF: i32 = std::mem::offset_of!(Cpu, sp) as i32;
+const V_OFF: i32 = std::mem::offset_of!(Cpu, v) as i32;
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 unsafe extern "C" {
@@ -158,6 +159,25 @@ impl Emitter {
         self.i32(off);
     }
 
+    fn load_xmm_s(&mut self, xmm: u8, vreg: u32, is64: bool) {
+        // movss/movsd xmmN, [rdi + disp32]
+        self.b(if is64 { 0xF2 } else { 0xF3 });
+        self.b(0x0F);
+        self.b(0x10);
+        self.b(0x87 | (xmm << 3));
+        self.i32(V_OFF + (vreg as i32) * 16);
+    }
+
+    fn store_xmm0_v(&mut self, vreg: u32, is64: bool) {
+        // ARM64 scalar FP writes zero the upper bits of Vd:
+        // xorps xmm3, xmm3; movss/movsd xmm3, xmm0; movups [rdi + disp32], xmm3
+        self.bytes(&[0x0F, 0x57, 0xDB]);
+        self.b(if is64 { 0xF2 } else { 0xF3 });
+        self.bytes(&[0x0F, 0x10, 0xD8]);
+        self.bytes(&[0x0F, 0x11, 0x9F]);
+        self.i32(V_OFF + (vreg as i32) * 16);
+    }
+
     fn emit_ret_pc(&mut self, next_pc: u64) {
         self.mov_rax_imm64(next_pc);
         self.b(0xC3); // ret
@@ -261,6 +281,77 @@ impl Emitter {
                 _ => return Err(()),
             }
             self.store_rax(rd, sf, false);
+            return Ok(None);
+        }
+        // Scalar FP data-processing (2 source): FMUL/FDIV/FADD/FSUB
+        if (instr & 0xFF20_0C00) == 0x1E20_0800 {
+            let ftype = (instr >> 22) & 3;
+            let is64 = match ftype {
+                0 => false,
+                1 => true,
+                _ => return Err(()),
+            };
+            let rm = (instr >> 16) & 31;
+            let op = (instr >> 12) & 0xF;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            let pfx = if is64 { 0xF2 } else { 0xF3 };
+            let sse_op = match op {
+                0x0 => 0x59, // FMUL -> mulss/mulsd
+                0x1 => 0x5E, // FDIV -> divss/divsd
+                0x2 => 0x58, // FADD -> addss/addsd
+                0x3 => 0x5C, // FSUB -> subss/subsd
+                _ => return Err(()),
+            };
+            self.load_xmm_s(0, rn, is64);
+            self.load_xmm_s(1, rm, is64);
+            self.bytes(&[pfx, 0x0F, sse_op, 0xC1]);
+            self.store_xmm0_v(rd, is64);
+            return Ok(None);
+        }
+        // Scalar FP data-processing (3 source): FMADD/FMSUB/FNMADD/FNMSUB
+        if (instr & 0xFF20_0000) == 0x1F00_0000 {
+            let ftype = (instr >> 22) & 3;
+            let is64 = match ftype {
+                0 => false,
+                1 => true,
+                _ => return Err(()),
+            };
+            let o1 = ((instr >> 21) & 1) != 0;
+            let rm = (instr >> 16) & 31;
+            let o0 = ((instr >> 15) & 1) != 0;
+            let ra = (instr >> 10) & 31;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            let pfx = if is64 { 0xF2 } else { 0xF3 };
+            self.load_xmm_s(0, rn, is64);
+            self.load_xmm_s(1, rm, is64);
+            self.load_xmm_s(2, ra, is64);
+            // xmm0 = n * m
+            self.bytes(&[pfx, 0x0F, 0x59, 0xC1]);
+            match (o1, o0) {
+                (false, false) => {
+                    // FMADD: a + n*m
+                    self.bytes(&[pfx, 0x0F, 0x58, 0xC2]); // addss xmm0, xmm2
+                }
+                (false, true) => {
+                    // FMSUB: a - n*m
+                    self.bytes(&[pfx, 0x0F, 0x5C, 0xD0]); // subss xmm2, xmm0
+                    self.bytes(&[0x0F, 0x28, 0xC2]);      // movaps xmm0, xmm2
+                }
+                (true, false) => {
+                    // FNMADD: -(a + n*m)
+                    self.bytes(&[pfx, 0x0F, 0x58, 0xC2]); // addss xmm0, xmm2
+                    self.bytes(&[0x0F, 0x57, 0xDB]);      // xorps xmm3, xmm3
+                    self.bytes(&[pfx, 0x0F, 0x5C, 0xD8]); // subss xmm3, xmm0
+                    self.bytes(&[0x0F, 0x28, 0xC3]);      // movaps xmm0, xmm3
+                }
+                (true, true) => {
+                    // FNMSUB: n*m - a
+                    self.bytes(&[pfx, 0x0F, 0x5C, 0xC2]); // subss xmm0, xmm2
+                }
+            }
+            self.store_xmm0_v(rd, is64);
             return Ok(None);
         }
         Err(())
@@ -419,6 +510,42 @@ mod tests {
         assert_eq!(cpu_jit.x(3), 95);
         assert_eq!(cpu_jit.x(4), 127);
         assert_eq!(cpu_jit.x(5), 82);
+        assert_eq!(cpu_jit.pc, cpu_interp.pc);
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_scalar_fp() {
+        let base = 0x20000u64;
+        let program: [u32; 5] = [
+            0x1E21_0802, // fmul  s2, s0, s1
+            0x1E21_2843, // fadd  s3, s2, s1
+            0x1E20_3864, // fsub  s4, s3, s0
+            0x1F01_0085, // fmadd s5, s4, s1, s0
+            0x1F01_8486, // fmsub s6, s4, s1, s1
+        ];
+        let mut mem = GuestMemory::new();
+        mem.map_zero(base, 0x1000).unwrap();
+        for (i, ins) in program.iter().enumerate() {
+            mem.write_u32(base + (i as u64) * 4, *ins).unwrap();
+        }
+        let mut cpu_interp = Cpu::new();
+        cpu_interp.pc = base;
+        cpu_interp.set_v_s_f32(0, 3.0);
+        cpu_interp.set_v_s_f32(1, 2.5);
+        let mut hooks = NoHooks;
+        for _ in 0..program.len() {
+            step(&mut cpu_interp, &mut mem, &mut hooks).unwrap();
+        }
+
+        let mut cpu_jit = Cpu::new();
+        cpu_jit.pc = base;
+        cpu_jit.set_v_s_f32(0, 3.0);
+        cpu_jit.set_v_s_f32(1, 2.5);
+        let mut jit = JitCache::new();
+        assert!(jit.try_run(&mut cpu_jit, &mem));
+        for r in 0..=6 {
+            assert_eq!(cpu_jit.get_v_q(r), cpu_interp.get_v_q(r), "v{r} mismatch");
+        }
         assert_eq!(cpu_jit.pc, cpu_interp.pc);
     }
 }

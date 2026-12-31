@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Mutex, OnceLock};
 
 use pengudroid_arm64::{
-    Cpu, GuestMemory, Hooks, InstCache, LoadedModule, Step, load_elf64, step,
+    Cpu, GuestMemory, Hooks, InstCache, JitCache, LoadedModule, Step, load_elf64, step,
 };
 use crate::hostcall::pd_call_host;
 use crate::trampoline::HostRegs;
@@ -50,6 +50,12 @@ fn trace_progress() -> bool {
 fn trace_gl() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_GL").is_some())
+}
+
+#[inline]
+fn use_jit() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_NO_JIT").is_none())
 }
 
 #[inline]
@@ -1351,6 +1357,8 @@ impl Runtime {
         let trace_imports = trace_imports();
         let profiling = std::env::var_os("PENGUDROID_PROFILE").is_some();
         let mut inst_cache = InstCache::new();
+        let mut jit_cache = JitCache::new();
+        let jit_enabled = use_jit();
         let mut prof_step_ns: u64 = 0;
         let mut prof_start = std::time::Instant::now();
         let mut steps_until_progress: u32 = 200_000;
@@ -1468,6 +1476,8 @@ impl Runtime {
                 let r = step(&mut cpu, &mut self.memory, &mut hooks);
                 prof_step_ns += (t0.elapsed().as_nanos() as u64) * 1024;
                 r
+            } else if jit_enabled && !trace_exit && !trace_progress && jit_cache.try_run(&mut cpu, &self.memory) {
+                Ok(Step::Continue)
             } else {
                 inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks)
             };
