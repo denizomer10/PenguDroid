@@ -60,7 +60,11 @@ fn trace_tick() -> bool {
 
 fn use_jit() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("PENGUDROID_ARM64_JIT").is_some())
+    *V.get_or_init(|| {
+        std::env::var("PENGUDROID_ARM64_JIT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
 }
 
 fn main_slice_limit() -> u64 {
@@ -1642,14 +1646,11 @@ impl Runtime {
                     let mut ran = 0u64;
                     while ran < budget {
                         if jit_enabled {
-                            let n = jit_cache.try_run(&mut cpu, &mut self.memory);
-                            if n > 0 {
-                                jit_insns += n;
-                                ran += n;
-                                if cpu.pc < lo || cpu.pc >= hi {
-                                    break;
-                                }
-                                continue;
+                            let (n, missed) = jit_cache.try_run_burst(&mut cpu, &mut self.memory, lo, hi, budget - ran);
+                            jit_insns += n;
+                            ran += n;
+                            if !missed {
+                                break;
                             }
                             jit_misses += 1;
                         }

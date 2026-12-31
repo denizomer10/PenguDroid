@@ -205,8 +205,14 @@ impl Emitter {
 
     fn emit_prologue(&mut self) {
         // push r14; push r15; sub rsp, 8 (keeps 16-byte stack alignment for helper calls)
-        // [rsp] holds the self-loop iteration counter (starts at 1).
         // mov r15, rdi (cpu); mov r14, rsi (mem)
+        self.bytes(&[0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x08]);
+        self.bytes(&[0x49, 0x89, 0xFF]); // mov r15, rdi
+        self.bytes(&[0x49, 0x89, 0xF6]); // mov r14, rsi
+    }
+
+    fn emit_prologue_loop(&mut self) {
+        // Same as emit_prologue, plus [rsp] = 1 for the self-loop iteration counter.
         self.bytes(&[0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x08]);
         self.bytes(&[0x48, 0xC7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00]); // mov qword [rsp], 1
         self.bytes(&[0x49, 0x89, 0xFF]); // mov r15, rdi
@@ -214,6 +220,11 @@ impl Emitter {
     }
 
     fn emit_epilogue_ret_rax(&mut self) {
+        // add rsp, 8; pop r15; pop r14; ret
+        self.bytes(&[0x48, 0x83, 0xC4, 0x08, 0x41, 0x5F, 0x41, 0x5E, 0xC3]);
+    }
+
+    fn emit_epilogue_loop_ret_rax(&mut self) {
         // mov rcx, [rsp]; mov [r15 + JIT_ITERS_OFF], rcx
         // add rsp, 8; pop r15; pop r14; ret
         self.bytes(&[0x48, 0x8B, 0x0C, 0x24]);
@@ -222,9 +233,13 @@ impl Emitter {
         self.bytes(&[0x48, 0x83, 0xC4, 0x08, 0x41, 0x5F, 0x41, 0x5E, 0xC3]);
     }
 
-    fn emit_ret_pc(&mut self, next_pc: u64) {
+    fn emit_ret_pc(&mut self, next_pc: u64, is_loop: bool) {
         self.mov_rax_imm64(next_pc);
-        self.emit_epilogue_ret_rax();
+        if is_loop {
+            self.emit_epilogue_loop_ret_rax();
+        } else {
+            self.emit_epilogue_ret_rax();
+        }
     }
 
     /// Inline TLB lookup for guest address in `rax` (size `nbytes` = 1,2,4,8).
@@ -1423,11 +1438,107 @@ impl JitCache {
         0
     }
 
+    /// Execute compiled basic blocks back-to-back while `cpu.pc` stays in
+    /// `[lo, hi)` and executed guest instructions stay below `budget`.
+    /// Returns `(ran_insns, missed)`.
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[inline]
+    pub fn try_run_burst(
+        &mut self,
+        cpu: &mut Cpu,
+        memory: &mut GuestMemory,
+        lo: u64,
+        hi: u64,
+        budget: u64,
+    ) -> (u64, bool) {
+        let mut ran = 0u64;
+        while ran < budget {
+            let start_pc = cpu.pc;
+            if start_pc < lo || start_pc >= hi || (start_pc & 3) != 0 {
+                return (ran, false);
+            }
+            let slot = ((start_pc >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & L1_MASK;
+            let (func, insns) = if self.l1[slot].pc == start_pc {
+                (self.l1[slot].func, self.l1[slot].insns)
+            } else if let Some(&(f, n)) = self.l2.get(&start_pc) {
+                self.l1[slot] = JitEntry { pc: start_pc, func: f, insns: n };
+                (f, n)
+            } else {
+                let (f, n) = match self.compile(start_pc, memory) {
+                    Some((f, n)) => (Some(f), n),
+                    None => (None, 0),
+                };
+                self.l2.insert(start_pc, (f, n));
+                self.l1[slot] = JitEntry { pc: start_pc, func: f, insns: n };
+                (f, n)
+            };
+            if let Some(f) = func {
+                cpu.jit_iters = 1;
+                cpu.pc = f(cpu as *mut Cpu, memory as *mut GuestMemory);
+                self.executed_blocks += 1;
+                ran += insns.saturating_mul(cpu.jit_iters.max(1));
+            } else {
+                return (ran, true);
+            }
+        }
+        (ran, false)
+    }
+
+    #[cfg(not(all(unix, target_arch = "x86_64")))]
+    pub fn try_run_burst(
+        &mut self,
+        _cpu: &mut Cpu,
+        _memory: &mut GuestMemory,
+        _lo: u64,
+        _hi: u64,
+        _budget: u64,
+    ) -> (u64, bool) {
+        (0, true)
+    }
+
     #[cfg(all(unix, target_arch = "x86_64"))]
     fn compile(&mut self, start_pc: u64, memory: &GuestMemory) -> Option<(BlockFn, u64)> {
         let code = self.code.as_mut()?;
+        // Pre-scan up to MAX_BLOCK_INSNS to detect whether this block closes a
+        // direct self-loop back to `start_pc`; non-loop blocks skip the counter.
+        let mut is_self_loop = false;
+        {
+            let mut spc = start_pc;
+            for _ in 0..MAX_BLOCK_INSNS {
+                let Ok(ins) = memory.fetch_u32(spc) else { break };
+                if (ins & 0xFF00_0010) == 0x5400_0000 {
+                    let imm19 = ((ins >> 5) & 0x7FFFF) as i64;
+                    let disp = ((imm19 << 45) >> 43) as i64;
+                    if (spc as i64).wrapping_add(disp) as u64 == start_pc {
+                        is_self_loop = true;
+                        break;
+                    }
+                    break;
+                } else if (ins & 0x7E00_0000) == 0x3400_0000 {
+                    let imm19 = ((ins >> 5) & 0x7FFFF) as i64;
+                    let disp = ((imm19 << 45) >> 43) as i64;
+                    if (spc as i64).wrapping_add(disp) as u64 == start_pc {
+                        is_self_loop = true;
+                        break;
+                    }
+                    break;
+                } else if (ins & 0xFC00_0000) == 0x1400_0000
+                    || (ins & 0xFC00_0000) == 0x9400_0000
+                    || (ins & 0xFFFF_FC1F) == 0xD61F_0000
+                    || (ins & 0xFFFF_FC1F) == 0xD65F_0000
+                    || (ins & 0x7E00_0000) == 0x3600_0000
+                {
+                    break;
+                }
+                spc = spc.wrapping_add(4);
+            }
+        }
         let mut em = Emitter::new();
-        em.emit_prologue();
+        if is_self_loop {
+            em.emit_prologue_loop();
+        } else {
+            em.emit_prologue();
+        }
         let loop_body = em.buf.len();
         let mut pc = start_pc;
         let mut count = 0usize;
@@ -1440,7 +1551,7 @@ impl JitCache {
                 let imm19 = ((instr >> 5) & 0x7FFFF) as i64;
                 let disp = ((imm19 << 45) >> 43) as i64;
                 let taken = (pc as i64).wrapping_add(disp) as u64;
-                if taken == start_pc {
+                if taken == start_pc && is_self_loop {
                     let fall = pc.wrapping_add(4);
                     let cond = instr & 0xF;
                     em.emit_eval_cond_al(cond);
@@ -1462,7 +1573,7 @@ impl JitCache {
                     em.i32(rel);
                     // exit_budget: mov rax, start_pc; epilogue
                     let budget_pos = em.buf.len();
-                    em.emit_ret_pc(start_pc);
+                    em.emit_ret_pc(start_pc, true);
                     // exit_fall:
                     let fall_pos = em.buf.len();
                     let patch = |buf: &mut [u8], at: usize, tgt: usize| {
@@ -1481,7 +1592,7 @@ impl JitCache {
                 let imm19 = ((instr >> 5) & 0x7FFFF) as i64;
                 let disp = ((imm19 << 45) >> 43) as i64;
                 let taken = (pc as i64).wrapping_add(disp) as u64;
-                if taken == start_pc {
+                if taken == start_pc && is_self_loop {
                     let fall = pc.wrapping_add(4);
                     let rt = instr & 31;
                     em.load_rax(rt, sf, false);
@@ -1502,7 +1613,7 @@ impl JitCache {
                     let rel = (loop_body as i64 - (em.buf.len() as i64 + 4)) as i32;
                     em.i32(rel);
                     let budget_pos = em.buf.len();
-                    em.emit_ret_pc(start_pc);
+                    em.emit_ret_pc(start_pc, true);
                     let fall_pos = em.buf.len();
                     let patch = |buf: &mut [u8], at: usize, tgt: usize| {
                         let r = (tgt as i64 - (at as i64 + 4)) as i32;
@@ -1537,9 +1648,13 @@ impl JitCache {
             return None;
         }
         if rax_has_pc {
-            em.emit_epilogue_ret_rax();
+            if is_self_loop {
+                em.emit_epilogue_loop_ret_rax();
+            } else {
+                em.emit_epilogue_ret_rax();
+            }
         } else {
-            em.emit_ret_pc(exit_pc);
+            em.emit_ret_pc(exit_pc, is_self_loop);
         }
         let func = match code.emit_slice(&em.buf) {
             Some(f) => f,
