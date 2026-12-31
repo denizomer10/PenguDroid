@@ -231,6 +231,16 @@ fn worker_dispatch_import(
         "floorf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).floor()),
         "ceilf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).ceil()),
         "fmodf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0) % cpu.get_v_s_f32(1)),
+        "ldexp" => {
+            let x = cpu.get_v_d_f64(0);
+            let exp = x0 as u32 as i32;
+            cpu.set_v_d_f64(0, x * (exp as f64).exp2());
+        }
+        "ldexpf" => {
+            let x = cpu.get_v_s_f32(0);
+            let exp = x0 as u32 as i32;
+            cpu.set_v_s_f32(0, x * (exp as f32).exp2());
+        }
         "sem_init" => {
             if x0 != 0 {
                 let _ = mem.write_u32(x0, x2 as u32);

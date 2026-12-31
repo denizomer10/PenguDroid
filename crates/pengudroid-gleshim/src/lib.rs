@@ -3520,20 +3520,27 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
         st.bgrx.resize(w * h * 4, 0);
     }
 
+    let prof_on = {
+        static V: OnceLock<bool> = OnceLock::new();
+        *V.get_or_init(|| std::env::var_os("PENGUDROID_GLESHIM_PROF").is_some())
+    };
+    let t_rp0 = if prof_on { Some(std::time::Instant::now()) } else { None };
     read_pixels(0, 0, w as i32, h as i32, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, st.rgba.as_mut_ptr() as *mut c_void);
-    // Flip vertically (GL bottom-left -> X11 top-left) and convert RGBA -> BGRX.
+    let t_flip0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+    // Flip vertically (GL bottom-left -> X11 top-left) and convert RGBA -> BGRX
+    // using packed u32 word ops (bounds-check-free, auto-vectorizes cleanly).
+    let row_words = w;
+    let src_u32 = std::slice::from_raw_parts(st.rgba.as_ptr() as *const u32, w * h);
+    let dst_u32 = std::slice::from_raw_parts_mut(st.bgrx.as_mut_ptr() as *mut u32, w * h);
     for y in 0..h {
-        let src_row = (h - 1 - y) * w * 4;
-        let dst_row = y * w * 4;
-        for x in 0..w {
-            let si = src_row + x * 4;
-            let di = dst_row + x * 4;
-            st.bgrx[di] = st.rgba[si + 2];     // B
-            st.bgrx[di + 1] = st.rgba[si + 1]; // G
-            st.bgrx[di + 2] = st.rgba[si];     // R
-            st.bgrx[di + 3] = 0xFF;            // X
+        let src_row = &src_u32[(h - 1 - y) * row_words..(h - y) * row_words];
+        let dst_row = &mut dst_u32[y * row_words..(y + 1) * row_words];
+        for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+            // s = 0xAABBGGRR (LE) -> d = 0xFFRRGGBB (LE BGRX)
+            *d = ((s & 0x0000_00FF) << 16) | (s & 0x0000_FF00) | ((s & 0x00FF_0000) >> 16) | 0xFF00_0000;
         }
     }
+    let t_put0 = if prof_on { Some(std::time::Instant::now()) } else { None };
     let img = (st.x_create_image)(
         st.dpy, st.visual, st.depth as u32, 2 /* ZPixmap */, 0,
         st.bgrx.as_mut_ptr(), w as u32, h as u32, 32, (w * 4) as i32,
@@ -3545,6 +3552,7 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
         extern "C" { fn free(p: *mut c_void); }
         free(img);
     }
+    let t_end = if prof_on { Some(std::time::Instant::now()) } else { None };
     // Lightweight live capture probe (DXVK-native-style): sample pixels directly from the
     // already-read RGBA buffer with zero extra GPU readback, logging state transitions & FPS.
     static FRAME_IDX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3568,6 +3576,17 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
         0x1_0000_0000 | (distinct as u64)
     };
     let prev = LAST_SOLID.swap(state_key, std::sync::atomic::Ordering::Relaxed);
+    if let (Some(t0p), Some(tf), Some(tp), Some(te)) = (t_rp0, t_flip0, t_put0, t_end) {
+        if frame_n <= 5 || frame_n % 60 == 0 {
+            eprintln!(
+                "[gleshim-prof] frame={frame_n} read_pixels={:.2}ms flip={:.2}ms xput={:.2}ms total={:.2}ms",
+                (tf - t0p).as_secs_f64() * 1e3,
+                (tp - tf).as_secs_f64() * 1e3,
+                (te - tp).as_secs_f64() * 1e3,
+                (te - t0p).as_secs_f64() * 1e3,
+            );
+        }
+    }
     if prev != state_key || frame_n == 1 || frame_n % 60 == 0 {
         let fps = frame_n as f64 / t0.elapsed().as_secs_f64().max(1e-6);
         let desc = if distinct == 1 {
