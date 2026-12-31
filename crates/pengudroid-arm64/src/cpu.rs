@@ -7,6 +7,7 @@ pub const NZCV_C: u32 = 1 << 29;
 pub const NZCV_V: u32 = 1 << 28;
 
 /// AArch64 CPU state.
+#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
     /// X0..X30. Register 31 is the zero register / stack pointer depending on

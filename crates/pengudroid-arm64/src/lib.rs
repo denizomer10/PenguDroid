@@ -12,6 +12,7 @@
 
 pub mod cpu;
 pub mod elf;
+pub mod jit;
 pub mod memory;
 pub mod interpreter;
 
@@ -20,4 +21,5 @@ pub use elf::{Elf64Error, LoadedModule, SymbolResolver, load_elf64};
 pub use interpreter::{
     Fault, FaultKind, Hooks, InstCache, Step, step,
 };
+pub use jit::{BlockFn, JitCache};
 pub use memory::{GuestMemory, Memory, MemoryError, PAGE_SIZE};
