@@ -218,6 +218,15 @@ fn worker_dispatch_import(
         "acosf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).acos()),
         "atanf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).atan()),
         "atan2f" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).atan2(cpu.get_v_s_f32(1))),
+        "sincosf" => {
+            let (s, c) = cpu.get_v_s_f32(0).sin_cos();
+            if x0 != 0 {
+                let _ = mem.write_u32(x0, s.to_bits());
+            }
+            if x1 != 0 {
+                let _ = mem.write_u32(x1, c.to_bits());
+            }
+        }
         "sqrtf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).sqrt()),
         "floorf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).floor()),
         "ceilf" => cpu.set_v_s_f32(0, cpu.get_v_s_f32(0).ceil()),
@@ -270,7 +279,7 @@ fn worker_dispatch_import(
             }
             cpu.set_x(0, cmp as u64);
         }
-        "memcpy" | "memmove" => {
+        "memcpy" | "memmove" | "__memcpy_chk" | "__memmove_chk" => {
             let n = x2 as usize;
             if n > 0 && x0 != x1 {
                 if let Ok(buf) = mem.read_slice(x1, n) {
@@ -279,7 +288,7 @@ fn worker_dispatch_import(
             }
             cpu.set_x(0, x0);
         }
-        "memset" => {
+        "memset" | "__memset_chk" => {
             let n = x2 as usize;
             let byte = x1 as u8;
             if n > 0 {
