@@ -1462,7 +1462,7 @@ impl Runtime {
                 }
                 return Ok((cpu.x(0), cpu.get_v_q(0)));
             }
-            let step_result = if profiling && step_index % 1024 == 0 {
+            let mut step_result = if profiling && step_index % 1024 == 0 {
                 let t0 = std::time::Instant::now();
                 let r = step(&mut cpu, &mut self.memory, &mut hooks);
                 prof_step_ns += (t0.elapsed().as_nanos() as u64) * 1024;
@@ -1470,6 +1470,27 @@ impl Runtime {
             } else {
                 step(&mut cpu, &mut self.memory, &mut hooks)
             };
+            // Fast inner burst loop: while executing straight inside the cached
+            // guest code segment with no tracing/profiling active, hoist all
+            // scheduler, SENTINEL, stub, and range checks out of the hot loop.
+            if !trace_exit && !trace_progress && !profiling && !self.guest_ranges_dirty {
+                let lo = self.last_guest_lo;
+                let hi = self.last_guest_hi;
+                if matches!(step_result, Ok(Step::Continue)) && cpu.pc >= lo && cpu.pc < hi && self.scheduling_active && self.nested_depth == 0 && !self.yield_requested {
+                    let budget = 250_000u64.saturating_sub(self.slice_steps).min(64);
+                    let mut ran = 0u64;
+                    while ran < budget {
+                        let r = step(&mut cpu, &mut self.memory, &mut hooks);
+                        if !matches!(r, Ok(Step::Continue)) || cpu.pc < lo || cpu.pc >= hi {
+                            step_result = r;
+                            ran += 1;
+                            break;
+                        }
+                        ran += 1;
+                    }
+                    self.slice_steps += ran;
+                }
+            }
             match step_result {
                 Ok(Step::Continue) => {
                     let next = cpu.pc;

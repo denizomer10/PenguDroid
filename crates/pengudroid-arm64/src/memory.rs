@@ -30,7 +30,7 @@ impl Hasher for FxHasher {
         }
     }
     fn write_u64(&mut self, i: u64) {
-        self.add(i as usize);
+        self.add((i >> 12) as usize);
     }
     fn write_usize(&mut self, i: usize) {
         self.add(i);
@@ -358,7 +358,9 @@ impl GuestMemory {
                 }
             };
             let bytes = unsafe { &*ptr };
-            return Ok(u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
+            // SAFETY: `off + 4 <= PAGE_SIZE` is checked immediately above.
+            let raw = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(off) as *const u32) };
+            return Ok(u32::from_le(raw));
         }
         let mut b = [0u8; 4];
         self.read_bytes(addr, &mut b)?;
