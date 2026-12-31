@@ -580,8 +580,10 @@ impl Emitter {
             }
             return Ok(None);
         }
-        // LDR / STR (register offset, LSL #0 or #size, option == 0b011 UXTX)
-        if (instr & 0x3B20_0C00) == 0x3820_0800 && ((instr >> 13) & 7) == 3 {
+        // LDR / STR (register offset, option = UXTW(2), UXTX(3), SXTW(6), SXTX(7))
+        if (instr & 0x3B20_0C00) == 0x3820_0800 {
+            let opt = (instr >> 13) & 7;
+            if !matches!(opt, 2 | 3 | 6 | 7) { return Err(()); }
             let size = (instr >> 30) & 3;
             let is_fp = ((instr >> 26) & 1) != 0;
             let opc = (instr >> 22) & 3;
@@ -595,7 +597,14 @@ impl Emitter {
             let is_load_u = opc == 1;
             if !is_store && !is_load_u { return Err(()); }
             self.load_rax(rn, true, true);
-            self.load_rcx(rm, true);
+            match opt {
+                2 => self.load_rcx(rm, false),            // UXTW: zero-extended wRm
+                6 => {                                    // SXTW: sign-extended wRm
+                    self.load_rcx(rm, false);
+                    self.bytes(&[0x48, 0x63, 0xC9]);      // movsxd rcx, ecx
+                }
+                _ => self.load_rcx(rm, true),             // UXTX / SXTX: full xRm
+            }
             if shift_bit && size > 0 {
                 self.bytes(&[0x48, 0xC1, 0xE1, size as u8]); // shl rcx, size
             }
@@ -623,6 +632,93 @@ impl Emitter {
                     self.store_rax(rt, size == 3, false);
                 }
             }
+            return Ok(None);
+        }
+        // ADD / ADDS / SUB / SUBS (extended register)
+        if (instr & 0x1FE0_0000) == 0x0B20_0000 {
+            let sf = (instr >> 31) != 0;
+            let is_sub = ((instr >> 30) & 1) != 0;
+            let set_flags = ((instr >> 29) & 1) != 0;
+            let rm = (instr >> 16) & 31;
+            let opt = (instr >> 13) & 7;
+            let imm3 = (instr >> 10) & 7;
+            if imm3 > 4 { return Err(()); }
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            self.load_rax(rn, sf, true);
+            self.load_rcx(rm, sf && (opt == 3 || opt == 7));
+            match opt {
+                0 => self.bytes(&[0x48, 0x0F, 0xB6, 0xC9]), // movzx rcx, cl (UXTB)
+                1 => self.bytes(&[0x48, 0x0F, 0xB7, 0xC9]), // movzx rcx, cx (UXTH)
+                2 => self.bytes(&[0x89, 0xC9]),             // mov ecx, ecx  (UXTW)
+                3 | 7 => {}                                 // UXTX / SXTX
+                4 => self.bytes(&[0x48, 0x0F, 0xBE, 0xC9]), // movsx rcx, cl (SXTB)
+                5 => self.bytes(&[0x48, 0x0F, 0xBF, 0xC9]), // movsx rcx, cx (SXTH)
+                6 => self.bytes(&[0x48, 0x63, 0xC9]),       // movsxd rcx, ecx (SXTW)
+                _ => unreachable!(),
+            }
+            if imm3 > 0 {
+                self.bytes(&[0x48, 0xC1, 0xE1, imm3 as u8]); // shl rcx, imm3
+            }
+            match (sf, is_sub) {
+                (true, true) => self.bytes(&[0x48, 0x29, 0xC8]),  // sub rax, rcx
+                (true, false) => self.bytes(&[0x48, 0x01, 0xC8]), // add rax, rcx
+                (false, true) => self.bytes(&[0x29, 0xC8]),       // sub eax, ecx
+                (false, false) => self.bytes(&[0x01, 0xC8]),      // add eax, ecx
+            }
+            if set_flags {
+                self.emit_store_nzcv(is_sub);
+            }
+            self.store_rax(rd, sf, !set_flags);
+            return Ok(None);
+        }
+        // SBFM (ASR imm, SXTB, SXTH, SXTW, SBFX, SBFIZ)
+        if (instr & 0x7F80_0000) == 0x1300_0000 {
+            let sf = (instr >> 31) != 0;
+            let n = (instr >> 22) & 1;
+            if (sf && n == 0) || (!sf && n != 0) { return Err(()); }
+            let immr = (instr >> 16) & 0x3F;
+            let imms = (instr >> 10) & 0x3F;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            let bits = if sf { 64 } else { 32 };
+            if immr >= bits || imms >= bits { return Err(()); }
+            self.load_rax(rn, sf, false);
+            if imms >= immr {
+                // Extract bits [immr..=imms] and sign-extend from bit (imms - immr)
+                let width = imms - immr + 1;
+                let shl = 64 - width;
+                let lsr_plus_shl = shl - immr;
+                if imms == bits - 1 && immr > 0 {
+                    // Pure ASR immr!
+                    if sf {
+                        self.bytes(&[0x48, 0xC1, 0xF8, immr as u8]); // sar rax, immr
+                    } else {
+                        self.bytes(&[0xC1, 0xF8, immr as u8]);       // sar eax, immr
+                    }
+                } else {
+                    // Shift left to put MSB of field at bit 63, then arithmetic shift right.
+                    if lsr_plus_shl < 64 {
+                        self.bytes(&[0x48, 0xC1, 0xE0, lsr_plus_shl as u8]); // shl rax, 64-(imms+1)
+                    }
+                    if shl > 0 && shl < 64 {
+                        self.bytes(&[0x48, 0xC1, 0xF8, shl as u8]); // sar rax, 64-width
+                    }
+                }
+            } else {
+                // SBFIZ: sign-extend low (imms+1) bits and shift left by (bits - immr)
+                let width = imms + 1;
+                let sxt_sh = 64 - width;
+                let shift = bits - immr;
+                self.bytes(&[0x48, 0xC1, 0xE0, sxt_sh as u8]); // shl rax, 64-width
+                self.bytes(&[0x48, 0xC1, 0xF8, sxt_sh as u8]); // sar rax, 64-width
+                if sf {
+                    self.bytes(&[0x48, 0xC1, 0xE0, shift as u8]); // shl rax, shift
+                } else {
+                    self.bytes(&[0xC1, 0xE0, shift as u8]);       // shl eax, shift
+                }
+            }
+            self.store_rax(rd, sf, false);
             return Ok(None);
         }
         // ADD / ADDS / SUB / SUBS (immediate)
