@@ -1476,7 +1476,7 @@ impl Runtime {
                 let r = step(&mut cpu, &mut self.memory, &mut hooks);
                 prof_step_ns += (t0.elapsed().as_nanos() as u64) * 1024;
                 r
-            } else if jit_enabled && !trace_exit && !trace_progress && jit_cache.try_run(&mut cpu, &mut self.memory) {
+            } else if jit_enabled && !trace_exit && !trace_progress && jit_cache.try_run(&mut cpu, &mut self.memory) > 0 {
                 Ok(Step::Continue)
             } else {
                 inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks)
@@ -1491,6 +1491,16 @@ impl Runtime {
                     let budget = 250_000u64.saturating_sub(self.slice_steps).min(64);
                     let mut ran = 0u64;
                     while ran < budget {
+                        if jit_enabled {
+                            let n = jit_cache.try_run(&mut cpu, &mut self.memory);
+                            if n > 0 {
+                                ran += n;
+                                if cpu.pc < lo || cpu.pc >= hi {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                         let r = inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks);
                         if !matches!(r, Ok(Step::Continue)) || cpu.pc < lo || cpu.pc >= hi {
                             step_result = r;
