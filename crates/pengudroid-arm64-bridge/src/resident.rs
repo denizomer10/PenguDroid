@@ -5276,16 +5276,91 @@ impl Runtime {
                 cpu.set_x(0, pos);
             }
 
-            "ALooper_prepare" => {
-                // Match Android's Looper::prepare: return a non-null per-thread looper handle.
+            "ALooper_prepare" | "ALooper_forThread" => {
+                // Match Android's Looper::prepare / getForThread: return a non-null per-thread handle.
                 let looper = 0x0A10_0000u64 | (self.current_tid & 0xFFFF);
                 cpu.set_x(0, looper);
             }
-            "ALooper_pollOnce" => {
+            "ALooper_pollOnce" | "ALooper_pollAll" => {
                 // ALOOPER_POLL_TIMEOUT (-3): no pending fd/event callbacks.
                 cpu.set_x(0, (-3i64) as u64);
             }
-            "ALooper_wake" | "ASensorManager_getInstance" | "ASensorManager_createEventQueue" | "ASensorManager_destroyEventQueue" | "ASensorManager_getSensorList" | "ASensor_getMinDelay" | "ASensor_getName" | "ASensor_getType" | "ASensorEventQueue_enableSensor" | "ASensorEventQueue_disableSensor" | "ASensorEventQueue_getEvents" | "ASensorEventQueue_setEventRate" => {
+            "ALooper_acquire" | "ALooper_release" | "ALooper_removeFd" | "ALooper_wake" => {
+                cpu.set_x(0, 0);
+            }
+            "ALooper_addFd" => {
+                cpu.set_x(0, 1); // success (1)
+            }
+            "AAsset_isAllocated" => {
+                cpu.set_x(0, 0);
+            }
+            "AAsset_openFileDescriptor" | "AAsset_openFileDescriptor64" => {
+                cpu.set_x(0, (-1i64) as u64); // compressed / non-direct fd
+            }
+            "ASensorManager_getInstance" | "ASensorManager_getInstanceForPackage"
+            | "ASensorManager_createEventQueue" | "ASensorManager_destroyEventQueue"
+            | "ASensorManager_getSensorList" | "ASensorManager_getDynamicSensorList"
+            | "ASensorManager_getDefaultSensor" | "ASensorManager_getDefaultSensorEx"
+            | "ASensorManager_configureDirectReport"
+            | "ASensorManager_createHardwareBufferDirectChannel"
+            | "ASensorManager_createSharedMemoryDirectChannel"
+            | "ASensorManager_destroyDirectChannel"
+            | "ASensor_getMinDelay" | "ASensor_getName" | "ASensor_getType"
+            | "ASensor_getFifoMaxEventCount" | "ASensor_getFifoReservedEventCount"
+            | "ASensor_getHandle" | "ASensor_getHighestDirectReportRateLevel"
+            | "ASensor_getReportingMode" | "ASensor_getStringType" | "ASensor_getVendor"
+            | "ASensor_isDirectChannelTypeSupported" | "ASensor_isWakeUpSensor"
+            | "ASensorEventQueue_enableSensor" | "ASensorEventQueue_disableSensor"
+            | "ASensorEventQueue_getEvents" | "ASensorEventQueue_setEventRate" => {
+                cpu.set_x(0, 0);
+            }
+            "ASensor_getResolution" => {
+                cpu.set_v_s(0, 0);
+            }
+            "AConfiguration_new" => {
+                let addr = self.alloc_guest(128, 8).unwrap_or(0);
+                cpu.set_x(0, addr);
+            }
+            "AConfiguration_delete" | "AConfiguration_copy" | "AConfiguration_fromAssetManager"
+            | "AConfiguration_getKeyboard" | "AConfiguration_getKeysHidden"
+            | "AConfiguration_getLayoutDirection" | "AConfiguration_getMcc"
+            | "AConfiguration_getMnc" | "AConfiguration_getNavHidden"
+            | "AConfiguration_getNavigation" | "AConfiguration_getScreenLong"
+            | "AConfiguration_getScreenRound" | "AConfiguration_getTouchscreen"
+            | "AConfiguration_getUiModeNight" | "AConfiguration_getUiModeType"
+            | "AConfiguration_getGrammaticalGender" | "AConfiguration_diff" => {
+                cpu.set_x(0, 0);
+            }
+            "AConfiguration_getLanguage" => {
+                if gpr[1] != 0 { let _ = self.memory.write_bytes(gpr[1], b"en"); }
+                cpu.set_x(0, 0);
+            }
+            "AConfiguration_getCountry" => {
+                if gpr[1] != 0 { let _ = self.memory.write_bytes(gpr[1], b"US"); }
+                cpu.set_x(0, 0);
+            }
+            "AConfiguration_getDensity" => cpu.set_x(0, 160), // ACONFIGURATION_DENSITY_MEDIUM
+            "AConfiguration_getSdkVersion" => cpu.set_x(0, 35), // Android 15/16/17 API baseline
+            "AConfiguration_getOrientation" => cpu.set_x(0, 2), // ACONFIGURATION_ORIENTATION_LAND
+            "AConfiguration_getScreenWidthDp" => cpu.set_x(0, 1280),
+            "AConfiguration_getScreenHeightDp" => cpu.set_x(0, 720),
+            "AConfiguration_getSmallestScreenWidthDp" => cpu.set_x(0, 720),
+            "AConfiguration_getScreenSize" => cpu.set_x(0, 3), // ACONFIGURATION_SCREENSIZE_LARGE
+            "__android_log_buf_print" => {
+                let tag = self.read_guest_cstr(gpr[2], 256);
+                let fmt = self.read_guest_cstr(gpr[3], 4096);
+                eprintln!("[arm64-log] {tag}: {fmt}");
+                cpu.set_x(0, 0);
+            }
+            "__android_log_is_loggable" | "__android_log_is_loggable_len" => {
+                cpu.set_x(0, 1);
+            }
+            "__android_log_is_debuggable" | "__android_log_get_minimum_priority"
+            | "__android_log_set_minimum_priority" | "__android_log_set_default_tag"
+            | "__android_log_close" | "android_name_to_log_id" => {
+                cpu.set_x(0, 0);
+            }
+            "android_log_id_to_name" => {
                 cpu.set_x(0, 0);
             }
             "vsscanf" | "__isoc99_vsscanf" | "sscanf" | "__isoc99_sscanf" => {
