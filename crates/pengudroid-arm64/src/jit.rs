@@ -1437,6 +1437,73 @@ impl Emitter {
             self.i32(V_OFF + (rd as i32) * 16);
             return Ok(None);
         }
+        // AdvSIMD XTN (vector, q == 0): XTN Vd.{8B,4H,2S}, Vn.{8H,4S,2D}
+        if (instr & 0xBF3F_FC00) == 0x0E21_2800 && ((instr >> 30) & 1) == 0 {
+            let size = (instr >> 22) & 3;
+            if size >= 3 { return Err(()); }
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // movups xmm0, [r15 + V_OFF + rn*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            match size {
+                0 => { // 8H -> 8B
+                    self.mov_rax_imm64(0x00FF_00FF_00FF_00FF);
+                    self.bytes(&[0x66, 0x48, 0x0F, 0x6E, 0xCA]); // movq xmm1, rax (WAIT: 0xC8 = rax)
+                    // fix below: overwrite last byte cleanly
+                    self.buf.pop();
+                    self.buf.push(0xC8);
+                    self.bytes(&[0x66, 0x0F, 0x6C, 0xC9]);       // punpcklqdq xmm1, xmm1
+                    self.bytes(&[0x66, 0x0F, 0xDB, 0xC1]);       // pand xmm0, xmm1
+                    self.bytes(&[0x66, 0x0F, 0x67, 0xC0]);       // packuswb xmm0, xmm0
+                }
+                1 => { // 4S -> 4H
+                    self.bytes(&[0xF2, 0x0F, 0x70, 0xC0, 0x08]); // pshuflw xmm0, xmm0, 0x08
+                    self.bytes(&[0xF3, 0x0F, 0x70, 0xC0, 0x08]); // pshufhw xmm0, xmm0, 0x08
+                    self.bytes(&[0x66, 0x0F, 0x70, 0xC0, 0x08]); // pshufd  xmm0, xmm0, 0x08
+                }
+                2 => { // 2D -> 2S
+                    self.bytes(&[0x66, 0x0F, 0x70, 0xC0, 0x08]); // pshufd xmm0, xmm0, 0x08
+                }
+                _ => unreachable!(),
+            }
+            // movq xmm0, xmm0 (zero upper 64 bits)
+            self.bytes(&[0xF3, 0x0F, 0x7E, 0xC0]);
+            // movups [r15 + V_OFF + rd*16], xmm0
+            self.bytes(&[0x41, 0x0F, 0x11, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            return Ok(None);
+        }
+        // AdvSIMD scalar SCVTF (vector int32/int64 -> float32/float64): SCVTF Sd, Sn / Dd, Dn
+        if (instr & 0xFFBF_FC00) == 0x5E21_D800 {
+            let is64 = ((instr >> 22) & 1) != 0;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            if is64 {
+                // cvtsi2sd xmm0, qword [r15 + V_OFF + rn*16]
+                self.bytes(&[0xF2, 0x49, 0x0F, 0x2A, 0x87]);
+            } else {
+                // cvtsi2ss xmm0, dword [r15 + V_OFF + rn*16]
+                self.bytes(&[0xF3, 0x41, 0x0F, 0x2A, 0x87]);
+            }
+            self.i32(V_OFF + (rn as i32) * 16);
+            self.store_xmm0_v(rd, is64);
+            return Ok(None);
+        }
+        // AdvSIMD LD1 {Vt.S}[idx], [Xn] (single-lane 32-bit load, non-post-index)
+        if (instr & 0xBFFF_EC00) == 0x0D40_8000 {
+            let q = (instr >> 30) & 1;
+            let s = (instr >> 12) & 1;
+            let index = ((q << 1) | s) as i32;
+            let rn = (instr >> 5) & 31;
+            let rt = instr & 31;
+            self.load_rax(rn, true, true);
+            self.emit_call_mem_read(4);
+            // mov dword [r15 + V_OFF + rt*16 + index*4], eax
+            self.bytes(&[0x41, 0x89, 0x87]);
+            self.i32(V_OFF + (rt as i32) * 16 + index * 4);
+            return Ok(None);
+        }
         // AdvSIMD UZP1 (vector, 8B / 4H): UZP1 Vd.{8B,4H}, Vn, Vm (q == 0)
         if (instr & 0xBFA0_FC00) == 0x0E00_1800 && ((instr >> 30) & 1) == 0 {
             let size = (instr >> 22) & 3;
@@ -1995,6 +2062,48 @@ mod tests {
         assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
         assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
         assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_xtn_scvtf_and_ld1_lane_s() {
+        let code_base = 0xD0000u64;
+        let data_base = 0xE0000u64;
+        let program: [u32; 5] = [
+            0x0EA1_28A5, // xtn   v5.2s, v5.2d
+            0x5E21_D800, // scvtf s0, s0
+            0x0D40_91A0, // ld1   {v0.s}[1], [x13]
+            0x4D40_81A0, // ld1   {v0.s}[2], [x13]
+            0x4D40_91A0, // ld1   {v0.s}[3], [x13]
+        ];
+        let mut mem_i = GuestMemory::new();
+        let mut mem_j = GuestMemory::new();
+        for m in [&mut mem_i, &mut mem_j] {
+            m.map_zero(code_base, 0x1000).unwrap();
+            m.map_zero(data_base, 0x1000).unwrap();
+            for (i, ins) in program.iter().enumerate() {
+                m.write_u32(code_base + (i as u64) * 4, *ins).unwrap();
+            }
+            m.write_u32(data_base, 0x3F80_0000).unwrap(); // 1.0f32
+        }
+        let setup = |c: &mut Cpu| {
+            c.pc = code_base;
+            c.set_x(13, data_base);
+            c.set_v_q(5, 0xDEAD_BEEF_1234_5678_CAFE_BABE_9ABC_DEF0u128);
+            c.set_v_q(0, 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFB_u128); // s0 = -5
+        };
+        let mut ci = Cpu::new();
+        let mut cj = Cpu::new();
+        setup(&mut ci);
+        setup(&mut cj);
+        let mut hooks = NoHooks;
+        for _ in 0..program.len() {
+            step(&mut ci, &mut mem_i, &mut hooks).unwrap();
+        }
+        let mut jit = JitCache::new();
+        assert_eq!(jit.try_run(&mut cj, &mut mem_j), program.len() as u64);
+        assert_eq!(cj.pc, ci.pc);
+        assert_eq!(cj.get_v_q(5), ci.get_v_q(5), "v5 xtn mismatch");
+        assert_eq!(cj.get_v_q(0), ci.get_v_q(0), "v0 scvtf+ld1 mismatch");
     }
 
     #[test]
