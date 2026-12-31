@@ -1286,6 +1286,37 @@ impl Runtime {
             eprintln!("[gl-trace] {name} sig={} x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x}",
                 String::from_utf8_lossy(sig), cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3));
         }
+        {
+            static TRACE_DEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static DEEP_SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if *TRACE_DEEP.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_DEEP").is_some()) {
+                let s = DEEP_SWAPS.load(std::sync::atomic::Ordering::Relaxed) + 1;
+                if name == "glUniform4fv" && matches!(s, 1 | 25 | 50 | 51 | 60 | 100) {
+                    let loc = cpu.x(0) as i32;
+                    let count = cpu.x(1) as usize;
+                    let ptr = cpu.x(2);
+                    if count > 0 && ptr != 0 {
+                        let r = f32::from_bits(self.memory.read_u32(ptr).unwrap_or(0));
+                        let g = f32::from_bits(self.memory.read_u32(ptr + 4).unwrap_or(0));
+                        let b = f32::from_bits(self.memory.read_u32(ptr + 8).unwrap_or(0));
+                        let a = f32::from_bits(self.memory.read_u32(ptr + 12).unwrap_or(0));
+                        eprintln!("[deep-log] f={s} glUniform4fv loc={loc} count={count} rgba=({r:.3},{g:.3},{b:.3},{a:.3})");
+                    }
+                } else if name == "glUniform4f" && matches!(s, 1 | 25 | 50 | 51 | 60 | 100) {
+                    let loc = cpu.x(0) as i32;
+                    let r = f32::from_bits(cpu.get_v_s(0));
+                    let g = f32::from_bits(cpu.get_v_s(1));
+                    let b = f32::from_bits(cpu.get_v_s(2));
+                    let a = f32::from_bits(cpu.get_v_s(3));
+                    eprintln!("[deep-log] f={s} glUniform4f loc={loc} rgba=({r:.3},{g:.3},{b:.3},{a:.3})");
+                } else if name == "eglSwapBuffers" {
+                    let n = DEEP_SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if matches!(n, 1 | 25 | 50 | 51 | 60 | 100 | 300 | 600) {
+                        eprintln!("[deep-log] eglSwapBuffers #{n} tid={} lr=0x{:x}", self.current_tid, cpu.x(30));
+                    }
+                }
+            }
+        }
         if name == "eglSwapBuffers" {
             static TRACE_SWAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             static SWAP_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

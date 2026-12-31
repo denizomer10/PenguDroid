@@ -3545,6 +3545,40 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
         extern "C" { fn free(p: *mut c_void); }
         free(img);
     }
+    // Lightweight live capture probe (DXVK-native-style): sample pixels directly from the
+    // already-read RGBA buffer with zero extra GPU readback, logging state transitions & FPS.
+    static FRAME_IDX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_SOLID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static T_START: OnceLock<std::time::Instant> = OnceLock::new();
+    let frame_n = FRAME_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let t0 = *T_START.get_or_init(std::time::Instant::now);
+    let step = (w * h / 256).max(1);
+    let first = (st.rgba[0], st.rgba[1], st.rgba[2]);
+    let mut distinct = 1u32;
+    for idx in (0..(w * h)).step_by(step) {
+        let p = idx * 4;
+        if (st.rgba[p], st.rgba[p + 1], st.rgba[p + 2]) != first {
+            distinct += 1;
+            if distinct >= 8 { break; }
+        }
+    }
+    let state_key = if distinct == 1 {
+        ((first.0 as u64) << 16) | ((first.1 as u64) << 8) | (first.2 as u64)
+    } else {
+        0x1_0000_0000 | (distinct as u64)
+    };
+    let prev = LAST_SOLID.swap(state_key, std::sync::atomic::Ordering::Relaxed);
+    if prev != state_key || frame_n == 1 || frame_n % 60 == 0 {
+        let fps = frame_n as f64 / t0.elapsed().as_secs_f64().max(1e-6);
+        let desc = if distinct == 1 {
+            format!("solid rgb({},{},{})", first.0, first.1, first.2)
+        } else {
+            format!("multi-color ({distinct}+ sampled)")
+        };
+        if prev != state_key || frame_n == 1 || frame_n % 120 == 0 {
+            eprintln!("[gleshim-live] frame={frame_n} fps={fps:.1} {desc}");
+        }
+    }
     let mut ev = [0u8; 192];
     while (st.x_pending)(st.dpy) > 0 {
         (st.x_next_event)(st.dpy, ev.as_mut_ptr());
