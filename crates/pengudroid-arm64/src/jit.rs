@@ -1437,6 +1437,40 @@ impl Emitter {
             self.i32(V_OFF + (rd as i32) * 16);
             return Ok(None);
         }
+        // AdvSIMD UZP1 (vector, 8B / 4H): UZP1 Vd.{8B,4H}, Vn, Vm (q == 0)
+        if (instr & 0xBFA0_FC00) == 0x0E00_1800 && ((instr >> 30) & 1) == 0 {
+            let size = (instr >> 22) & 3;
+            let rm = (instr >> 16) & 31;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // movq xmm0, [r15 + V_OFF + rn*16]
+            self.bytes(&[0xF3, 0x41, 0x0F, 0x7E, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            // movq xmm1, [r15 + V_OFF + rm*16]
+            self.bytes(&[0xF3, 0x41, 0x0F, 0x7E, 0x8F]);
+            self.i32(V_OFF + (rm as i32) * 16);
+            // punpcklqdq xmm0, xmm1 -> [a0..a7, b0..b7]
+            self.bytes(&[0x66, 0x0F, 0x6C, 0xC1]);
+            if size == 0 {
+                // 8B: mask even bytes into u16s, then packuswb
+                self.mov_rax_imm64(0x00FF_00FF_00FF_00FF);
+                self.bytes(&[0x66, 0x48, 0x0F, 0x6E, 0xD0]); // movq xmm2, rax
+                self.bytes(&[0x66, 0x0F, 0x6C, 0xD2]);       // punpcklqdq xmm2, xmm2
+                self.bytes(&[0x66, 0x0F, 0xDB, 0xC2]);       // pand xmm0, xmm2
+                self.bytes(&[0x66, 0x0F, 0x67, 0xC0]);       // packuswb xmm0, xmm0
+            } else {
+                // 4H: pure SSE2 permute [a0,a2, b0,b2] into low 64 bits
+                self.bytes(&[0xF2, 0x0F, 0x70, 0xC0, 0xD8]); // pshuflw xmm0, xmm0, 0xD8
+                self.bytes(&[0xF3, 0x0F, 0x70, 0xC0, 0xD8]); // pshufhw xmm0, xmm0, 0xD8
+                self.bytes(&[0x66, 0x0F, 0x70, 0xC0, 0xD8]); // pshufd  xmm0, xmm0, 0xD8
+            }
+            // movq xmm0, xmm0 (zero upper 64 bits)
+            self.bytes(&[0xF3, 0x0F, 0x7E, 0xC0]);
+            // movups [r15 + V_OFF + rd*16], xmm0
+            self.bytes(&[0x41, 0x0F, 0x11, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            return Ok(None);
+        }
         // AdvSIMD REV64 (vector, 32-bit elements): REV64 Vd.{2S,4S}, Vn.{2S,4S}
         if (instr & 0xBFFF_FC00) == 0x0EA0_0800 {
             let q = ((instr >> 30) & 1) != 0;
@@ -1961,6 +1995,39 @@ mod tests {
         assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
         assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
         assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_uzp1_8b_4h() {
+        let base = 0xC0000u64;
+        let program: [u32; 2] = [
+            0x0E06_1806, // uzp1 v6.8b, v0.8b, v6.8b
+            0x0E45_1805, // uzp1 v5.4h, v0.4h, v5.4h
+        ];
+        let mut mem = GuestMemory::new();
+        mem.map_zero(base, 0x1000).unwrap();
+        for (i, ins) in program.iter().enumerate() {
+            mem.write_u32(base + (i as u64) * 4, *ins).unwrap();
+        }
+        let setup = |c: &mut Cpu| {
+            c.pc = base;
+            c.set_v_q(0, 0xDEAD_BEEF_CAFE_BABE_0706_0504_0302_0100u128);
+            c.set_v_q(5, 0x1111_2222_3333_4444_F00D_CCDD_AABB_9988u128);
+            c.set_v_q(6, 0x5555_6666_7777_8888_1716_1514_1312_1110u128);
+        };
+        let mut ci = Cpu::new();
+        let mut cj = Cpu::new();
+        setup(&mut ci);
+        setup(&mut cj);
+        let mut hooks = NoHooks;
+        for _ in 0..program.len() {
+            step(&mut ci, &mut mem, &mut hooks).unwrap();
+        }
+        let mut jit = JitCache::new();
+        assert_eq!(jit.try_run(&mut cj, &mut mem), program.len() as u64);
+        assert_eq!(cj.pc, ci.pc);
+        assert_eq!(cj.get_v_q(6), ci.get_v_q(6), "v6 uzp1.8b mismatch");
+        assert_eq!(cj.get_v_q(5), ci.get_v_q(5), "v5 uzp1.4h mismatch");
     }
 
     #[test]
