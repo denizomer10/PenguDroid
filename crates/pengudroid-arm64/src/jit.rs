@@ -381,6 +381,20 @@ impl Emitter {
         patch(&mut self.buf, jmp_done, done_pos);
     }
 
+    /// Capture host x86_64 `SF/ZF` after a bitwise op (`ANDS`/`TST`) into `cpu.nzcv`
+    /// with ARM64 semantics (`N = SF`, `Z = ZF`, `C = 0`, `V = 0`).
+    fn emit_store_nzcv_logic(&mut self) {
+        self.bytes(&[0x41, 0x0F, 0x98, 0xC0]); // sets r8b
+        self.bytes(&[0x41, 0x0F, 0x94, 0xC1]); // sete r9b
+        self.bytes(&[0x45, 0x0F, 0xB6, 0xC0]); // movzx r8d, r8b
+        self.bytes(&[0x41, 0xC1, 0xE0, 31]);   // shl r8d, 31 (N)
+        self.bytes(&[0x45, 0x0F, 0xB6, 0xC9]); // movzx r9d, r9b
+        self.bytes(&[0x41, 0xC1, 0xE1, 30]);   // shl r9d, 30 (Z)
+        self.bytes(&[0x45, 0x09, 0xC8]);       // or r8d, r9d
+        self.bytes(&[0x45, 0x89, 0x87]);       // mov [r15 + NZCV_OFF], r8d
+        self.i32(NZCV_OFF);
+    }
+
     /// Capture host x86_64 `SF/ZF/CF/OF` right after `add`/`sub` into `cpu.nzcv`
     /// using ARM64 carry semantics (`C = CF` for add, `C = !CF` for sub).
     fn emit_store_nzcv(&mut self, is_sub: bool) {
@@ -501,6 +515,22 @@ impl Emitter {
     /// block-terminating branch, `Ok(None)` to continue the block, or `Err(())`
     /// if the instruction is not lowered yet.
     fn lower(&mut self, pc: u64, instr: u32) -> Result<Option<u64>, ()> {
+        // ADR / ADRP (PC-relative constant address)
+        if (instr & 0x1F00_0000) == 0x1000_0000 {
+            let is_adrp = (instr >> 31) != 0;
+            let immlo = ((instr >> 29) & 3) as i64;
+            let immhi = ((instr >> 5) & 0x7FFFF) as i64;
+            let imm21 = (((immhi << 2) | immlo) << 43) >> 43;
+            let addr = if is_adrp {
+                (pc & !0xFFF).wrapping_add((imm21 << 12) as u64)
+            } else {
+                pc.wrapping_add(imm21 as u64)
+            };
+            let rd = instr & 31;
+            self.mov_rax_imm64(addr);
+            self.store_rax(rd, true, false);
+            return Ok(None);
+        }
         // B (unconditional relative branch)
         if (instr & 0xFC00_0000) == 0x1400_0000 {
             let imm26 = (instr & 0x03FF_FFFF) as i64;
@@ -1048,8 +1078,8 @@ impl Emitter {
             self.store_rax(rd, sf, false);
             return Ok(None);
         }
-        // Logical immediate (AND / ORR / EOR, non-flag-setting)
-        if (instr & 0x1F80_0000) == 0x1200_0000 && ((instr >> 29) & 3) != 3 {
+        // Logical immediate (AND / ORR / EOR / ANDS)
+        if (instr & 0x1F80_0000) == 0x1200_0000 {
             let sf = (instr >> 31) != 0;
             let opc = (instr >> 29) & 3;
             let n = (instr >> 22) & 1;
@@ -1065,7 +1095,17 @@ impl Emitter {
                 0 => self.bytes(&[0x48, 0x21, 0xC8]), // and rax, rcx
                 1 => self.bytes(&[0x48, 0x09, 0xC8]), // or rax, rcx
                 2 => self.bytes(&[0x48, 0x31, 0xC8]), // xor rax, rcx
-                _ => return Err(()),
+                3 => {
+                    if sf {
+                        self.bytes(&[0x48, 0x21, 0xC8]); // and rax, rcx
+                    } else {
+                        self.bytes(&[0x21, 0xC8]);       // and eax, ecx
+                    }
+                    self.emit_store_nzcv_logic();
+                    self.store_rax(rd, sf, false);
+                    return Ok(None);
+                }
+                _ => unreachable!(),
             }
             self.store_rax(rd, sf, true);
             return Ok(None);
@@ -1173,7 +1213,7 @@ impl Emitter {
             self.store_rax(rd, sf, false);
             return Ok(None);
         }
-        // AND / ORR / EOR (shifted register, any shift, N == 0)
+        // AND / ORR / EOR / ANDS (shifted register, any shift, N == 0)
         if (instr & 0x1FE0_0000) == 0x0A00_0000 {
             let sf = (instr >> 31) != 0;
             let shift = (instr >> 22) & 3;
@@ -1190,7 +1230,17 @@ impl Emitter {
                 0 => self.bytes(&[0x48, 0x21, 0xC8]), // and rax, rcx
                 1 => self.bytes(&[0x48, 0x09, 0xC8]), // or rax, rcx
                 2 => self.bytes(&[0x48, 0x31, 0xC8]), // xor rax, rcx
-                _ => return Err(()),
+                3 => {
+                    if sf {
+                        self.bytes(&[0x48, 0x21, 0xC8]); // and rax, rcx
+                    } else {
+                        self.bytes(&[0x21, 0xC8]);       // and eax, ecx
+                    }
+                    self.emit_store_nzcv_logic();
+                    self.store_rax(rd, sf, false);
+                    return Ok(None);
+                }
+                _ => unreachable!(),
             }
             self.store_rax(rd, sf, false);
             return Ok(None);
@@ -1544,6 +1594,7 @@ impl JitCache {
         let mut count = 0usize;
         let mut exit_pc = start_pc;
         let mut rax_has_pc = false;
+        let mut terminated = false;
         while count < MAX_BLOCK_INSNS {
             let Ok(instr) = memory.fetch_u32(pc) else { break };
             // In-block x86_64 self-loop chaining for B.cond / CBZ / CBNZ back to start_pc.
@@ -1584,6 +1635,7 @@ impl JitCache {
                     patch(&mut em.buf, jae_budget, budget_pos);
                     exit_pc = fall;
                     count += 1;
+                    terminated = true;
                     break;
                 }
             } else if (instr & 0x7E00_0000) == 0x3400_0000 {
@@ -1623,6 +1675,7 @@ impl JitCache {
                     patch(&mut em.buf, jae_budget, budget_pos);
                     exit_pc = fall;
                     count += 1;
+                    terminated = true;
                     break;
                 }
             }
@@ -1639,12 +1692,13 @@ impl JitCache {
                         exit_pc = target;
                     }
                     count += 1;
+                    terminated = true;
                     break;
                 }
                 Err(()) => break,
             }
         }
-        if count < 2 {
+        if count == 0 || (count < 2 && !terminated) {
             return None;
         }
         if rax_has_pc {
@@ -1814,6 +1868,49 @@ mod tests {
         assert_eq!(cj.get_v_q(2), ci.get_v_q(2));
         assert_eq!(cj.get_v_q(3), ci.get_v_q(3));
         assert_eq!(mem_j.read_u32(data_base + 0x100).unwrap(), mem_i.read_u32(data_base + 0x100).unwrap());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_for_adrp_ands_and_single_bl() {
+        let base = 0x1808_A66A8u64;
+        let program: [u32; 4] = [
+            0xD000_2C28, // adrp x8, #page
+            0x7200_811F, // tst  w8, #1
+            0xEA01_001F, // tst  x0, x1
+            0x9400_0004, // bl   +16
+        ];
+        let mut mem = GuestMemory::new();
+        mem.map_zero(0x1808_A6000, 0x2000).unwrap();
+        for (i, ins) in program.iter().enumerate() {
+            mem.write_u32(base + (i as u64) * 4, *ins).unwrap();
+        }
+        for (x0, x1) in [(0u64, 0xFFu64), (0x8000_0000_0000_0001u64, 0x8000_0000_0000_0000u64), (5u64, 1u64)] {
+            let mut ci = Cpu::new();
+            let mut cj = Cpu::new();
+            ci.pc = base; cj.pc = base;
+            ci.set_x(0, x0); cj.set_x(0, x0);
+            ci.set_x(1, x1); cj.set_x(1, x1);
+            let mut hooks = NoHooks;
+            for _ in 0..program.len() {
+                step(&mut ci, &mut mem, &mut hooks).unwrap();
+            }
+            let mut jit = JitCache::new();
+            assert_eq!(jit.try_run(&mut cj, &mut mem), program.len() as u64);
+            assert_eq!(cj.pc, ci.pc);
+            assert_eq!(cj.x(8), ci.x(8));
+            assert_eq!(cj.x(30), ci.x(30));
+            assert_eq!(cj.nzcv, ci.nzcv, "nzcv mismatch for x0={x0:#x} x1={x1:#x}");
+        }
+        // Single standalone BL block must also compile now (count == 1 && terminated).
+        let mut ci = Cpu::new();
+        let mut cj = Cpu::new();
+        ci.pc = base + 12; cj.pc = base + 12;
+        let mut hooks = NoHooks;
+        step(&mut ci, &mut mem, &mut hooks).unwrap();
+        let mut jit = JitCache::new();
+        assert_eq!(jit.try_run(&mut cj, &mut mem), 1);
+        assert_eq!(cj.pc, ci.pc);
+        assert_eq!(cj.x(30), ci.x(30));
     }
 
     #[test]
