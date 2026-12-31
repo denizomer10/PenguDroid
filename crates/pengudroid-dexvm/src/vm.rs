@@ -1784,15 +1784,6 @@ pub(crate) fn default_return_for_descriptor(desc: &str) -> Value {
     }
 }
 
-fn value_to_ffi(v: &Value) -> usize {
-    match v {
-        Value::Int(i) => *i as isize as usize,
-        Value::Long(l) => *l as usize,
-        Value::Ref(Some(id)) => *id,
-        _ => 0,
-    }
-}
-
 fn cmp_vals(a: &Value, b: &Value, kind: u8) -> bool {
     let ia = match a {
         Value::Int(i) => *i as isize,

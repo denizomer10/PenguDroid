@@ -4962,14 +4962,6 @@ pub fn try_invoke_builtin(
                 .unwrap_or(true);
             Ok(BuiltinResult::Handled(Value::Int(i32::from(empty))))
         }
-        ("Ljava/util/LinkedList;", "clear") => {
-            if let Some(id) = args.first().and_then(|v| v.as_ref()) {
-                if let Some(HeapObject::List(list)) = heap.get_mut(id) {
-                    list.clear();
-                }
-            }
-            Ok(BuiltinResult::Handled(Value::Void))
-        }
         ("Landroid/app/ActivityManager;", "isLowRamDevice") => Ok(BuiltinResult::Handled(Value::Int(0))),
         ("Landroid/app/UiModeManager;", "getCurrentModeType") => Ok(BuiltinResult::Handled(Value::Int(1))), // UI_MODE_TYPE_NORMAL
         ("Landroid/os/Process;", "myUid") => Ok(BuiltinResult::Handled(Value::Int(10000))),
