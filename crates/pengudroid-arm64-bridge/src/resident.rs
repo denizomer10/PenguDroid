@@ -4515,9 +4515,14 @@ impl Runtime {
                 self.assets_map.remove(&gpr[0]);
                 cpu.set_x(0, 0);
             }
-            "AAsset_getLength" | "AAsset_getLength64" | "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" => {
+            "AAsset_getLength" | "AAsset_getLength64" => {
                 let asset = gpr[0];
-                let remaining = self.assets_map.get(&asset).map(|st| (st.data.len() - st.pos) as u64).unwrap_or(0);
+                let total = self.assets_map.get(&asset).map(|st| st.data.len() as u64).unwrap_or(0);
+                cpu.set_x(0, total);
+            }
+            "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" => {
+                let asset = gpr[0];
+                let remaining = self.assets_map.get(&asset).map(|st| st.data.len().saturating_sub(st.pos) as u64).unwrap_or(0);
                 cpu.set_x(0, remaining);
             }
             "AAsset_getBuffer" => {
