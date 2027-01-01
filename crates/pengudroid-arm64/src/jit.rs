@@ -1504,6 +1504,60 @@ impl Emitter {
             self.i32(V_OFF + (rt as i32) * 16 + index * 4);
             return Ok(None);
         }
+        // AdvSIMD ADD Vd.2D, Vn.2D, Vm.2D (0x4EE0_8400)
+        if (instr & 0xFFE0_FC00) == 0x4EE0_8400 {
+            let rm = (instr >> 16) & 31;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // movups xmm0, [r15 + V_OFF + rn*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16);
+            // movups xmm1, [r15 + V_OFF + rm*16]
+            self.bytes(&[0x41, 0x0F, 0x10, 0x8F]);
+            self.i32(V_OFF + (rm as i32) * 16);
+            // paddq xmm0, xmm1
+            self.bytes(&[0x66, 0x0F, 0xD4, 0xC1]);
+            // movups [r15 + V_OFF + rd*16], xmm0
+            self.bytes(&[0x41, 0x0F, 0x11, 0x87]);
+            self.i32(V_OFF + (rd as i32) * 16);
+            return Ok(None);
+        }
+        // AdvSIMD CMHS Vd.2D, Vn.2D, Vm.2D (unsigned >= per 64-bit lane, 0x6EE0_3C00)
+        if (instr & 0xFFE0_FC00) == 0x6EE0_3C00 {
+            let rm = (instr >> 16) & 31;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            for lane in 0..2i32 {
+                let off_n = V_OFF + (rn as i32) * 16 + lane * 8;
+                let off_m = V_OFF + (rm as i32) * 16 + lane * 8;
+                let off_d = V_OFF + (rd as i32) * 16 + lane * 8;
+                // mov rax, [r15 + off_n]
+                self.bytes(&[0x49, 0x8B, 0x87]);
+                self.i32(off_n);
+                // cmp rax, [r15 + off_m]  (CF=1 iff unsigned a < b)
+                self.bytes(&[0x49, 0x3B, 0x87]);
+                self.i32(off_m);
+                // sbb rax, rax  (0 if a >= b, -1 if a < b)
+                self.bytes(&[0x48, 0x19, 0xC0]);
+                // not rax       (-1 if a >= b, 0 if a < b)
+                self.bytes(&[0x48, 0xF7, 0xD0]);
+                // mov [r15 + off_d], rax
+                self.bytes(&[0x49, 0x89, 0x87]);
+                self.i32(off_d);
+            }
+            return Ok(None);
+        }
+        // AdvSIMD UMOV Wd, Vn.B[index] (0x0E00_3C00, imm5[0] == 1)
+        if (instr & 0xFFE0_FC00) == 0x0E00_3C00 && ((instr >> 16) & 1) == 1 {
+            let index = ((instr >> 17) & 0xF) as i32;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            // movzx eax, byte ptr [r15 + V_OFF + rn*16 + index]
+            self.bytes(&[0x41, 0x0F, 0xB6, 0x87]);
+            self.i32(V_OFF + (rn as i32) * 16 + index);
+            self.store_rax(rd, false, false);
+            return Ok(None);
+        }
         // AdvSIMD UZP1 (vector, 8B / 4H): UZP1 Vd.{8B,4H}, Vn, Vm (q == 0)
         if (instr & 0xBFA0_FC00) == 0x0E00_1800 && ((instr >> 30) & 1) == 0 {
             let size = (instr >> 22) & 3;
