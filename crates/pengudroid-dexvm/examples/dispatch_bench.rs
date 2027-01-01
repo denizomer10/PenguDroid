@@ -32,6 +32,7 @@ fn fixture(d: usize) -> DexFile {
             .map(|method_idx| EncodedMethod {
                 method_idx,
                 access_flags: 9,
+                code_off: 0,
                 code: Some(Arc::clone(&code)),
             })
             .collect(),
@@ -49,6 +50,7 @@ fn fixture(d: usize) -> DexFile {
         methods,
         classes: vec![class],
         class_by_name: HashMap::from([(name, 0)]),
+        raw: Arc::from(&[][..]),
     }
 }
 fn main() {

@@ -2246,6 +2246,7 @@ mod state_tests {
                 virtual_methods: vec![EncodedMethod {
                     method_idx: 0,
                     access_flags: 1,
+                    code_off: 0,
                     code: code(1, vec![0x0071, 1, 0, 0x000e]),
                 }],
             },
@@ -2262,11 +2263,13 @@ mod state_tests {
                     EncodedMethod {
                         method_idx: 1,
                         access_flags: 9,
+                        code_off: 0,
                         code: code(0, vec![0x0060, 0, 0x000f]),
                     },
                     EncodedMethod {
                         method_idx: 2,
                         access_flags: 0x10008,
+                        code_off: 0,
                         code: code(0, vec![0x0071, 3, 0, 0x7012, 0x0067, 0, 0x000e]),
                     },
                 ],
@@ -2296,6 +2299,7 @@ mod state_tests {
             methods,
             classes,
             class_by_name: HashMap::new(),
+            raw: Arc::from(&[][..]),
         })
         .unwrap();
         assert!(vm.is_assignable_from("Ljava/lang/Thread;", worker));

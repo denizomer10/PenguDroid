@@ -25,6 +25,7 @@ pub(crate) struct IndexedClass {
 pub struct Vm {
     pub(crate) dexes: Vec<Arc<DexFile>>,
     pub(crate) classes: Arc<HashMap<String, IndexedClass>>,
+    code_cache: HashMap<(usize, u32), Arc<CodeItem>>,
     native_calls: HashMap<String, std::rc::Rc<crate::native_abi::NativeCall>>,
     pub missing_methods: BTreeMap<String, u64>,
     pub static_fields: HashMap<String, Value>,
@@ -73,6 +74,7 @@ impl Vm {
             threads: Arc::new(crate::threads::ThreadRuntime::default()),
             needs_bridge: false,
             owns_runtime: true,
+            code_cache: HashMap::new(),
             trace: std::env::var_os("PENGUDROID_TRACE_VM").is_some(),
         }
     }
@@ -219,12 +221,30 @@ impl Vm {
         None
     }
 
+    fn resolve_code(&mut self, dex_idx: usize, method: &EncodedMethod) -> Result<Option<Arc<CodeItem>>, String> {
+        if method.code.is_some() {
+            return Ok(method.code.clone());
+        }
+        if method.code_off == 0 {
+            return Ok(None);
+        }
+        let key = (dex_idx, method.code_off);
+        if let Some(cached) = self.code_cache.get(&key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let code = self.dexes[dex_idx].load_code(method)?;
+        if let Some(ref c) = code {
+            self.code_cache.insert(key, Arc::clone(c));
+        }
+        Ok(code)
+    }
+
     pub fn ensure_clinit(&mut self, class_name: &str) -> Result<(), String> {
         if self.clinit_done.contains(class_name) { return Ok(()); }
         if !self.threads.begin_init(class_name)? { return Ok(()); }
         let result = (|| {
             if let Some((di, declaring, method)) = self.find_method_in_hierarchy(class_name,"<clinit>","()V",false) {
-                if declaring==class_name { if let Some(code)=method.code {self.exec_code(di,&code,&[])?;} }
+                if declaring==class_name { if let Some(code)=self.resolve_code(di, &method)? {self.exec_code(di,&code,&[])?;} }
             }
             if self.pending_exception.is_some() { return Err(format!("ExceptionInInitializerError: {class_name}: {}",self.describe_exception(self.pending_exception.unwrap()))); }
             Ok(())
@@ -568,7 +588,7 @@ impl Vm {
         if let Some((di, resolved_cls, method)) = resolved_method
         {
             self.ensure_clinit(&resolved_cls)?;
-            if let Some(code) = method.code {
+            if let Some(code) = self.resolve_code(di, &method)? {
                 return self.exec_code(di, &code, args);
             }
             // Native method declared in DEX without RegisterNatives yet -> check dynamic JNI symbol.

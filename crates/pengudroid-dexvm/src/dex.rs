@@ -16,6 +16,7 @@ pub struct DexFile {
     pub methods: Vec<MethodId>,
     pub classes: Vec<ClassDef>,
     pub class_by_name: HashMap<String, usize>,
+    pub raw: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +80,7 @@ pub struct EncodedField {
 pub struct EncodedMethod {
     pub method_idx: usize,
     pub access_flags: u32,
+    pub code_off: u32,
     pub code: Option<Arc<CodeItem>>,
 }
 
@@ -416,24 +418,14 @@ impl DexFile {
                     prev += c.uleb128()? as usize;
                     let flags = c.uleb128()?;
                     let code_off = c.uleb128()?;
-                    let code = if code_off != 0 {
-                        Some(Arc::new(parse_code_item(data, code_off, &types)?))
-                    } else {
-                        None
-                    };
-                    direct_methods.push(EncodedMethod { method_idx: prev, access_flags: flags, code });
+                    direct_methods.push(EncodedMethod { method_idx: prev, access_flags: flags, code_off, code: None });
                 }
                 prev = 0;
                 for _ in 0..vm_len {
                     prev += c.uleb128()? as usize;
                     let flags = c.uleb128()?;
                     let code_off = c.uleb128()?;
-                    let code = if code_off != 0 {
-                        Some(Arc::new(parse_code_item(data, code_off, &types)?))
-                    } else {
-                        None
-                    };
-                    virtual_methods.push(EncodedMethod { method_idx: prev, access_flags: flags, code });
+                    virtual_methods.push(EncodedMethod { method_idx: prev, access_flags: flags, code_off, code: None });
                 }
             }
 
@@ -462,7 +454,18 @@ impl DexFile {
             methods,
             classes,
             class_by_name,
+            raw: Arc::from(data),
         })
+    }
+
+    pub fn load_code(&self, method: &EncodedMethod) -> Result<Option<Arc<CodeItem>>, String> {
+        if method.code.is_some() {
+            return Ok(method.code.clone());
+        }
+        if method.code_off == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(parse_code_item(&self.raw, method.code_off, &self.types)?)))
     }
 }
 
