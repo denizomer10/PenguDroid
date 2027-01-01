@@ -706,8 +706,15 @@ fn exec_dp_immediate(cpu: &mut Cpu, pc: u64, instr: u32) -> Option<Result<Step, 
                 ((res >> 31) & 1) != 0
             };
             cpu.set_flags(nflag, res == 0, false, false);
+            write_zr(cpu, rd, res, sf);
+        } else {
+            // AND/ORR/EOR immediate with rd == 31 writes SP, not XZR.
+            if rd == 31 {
+                cpu.set_sp(res);
+            } else {
+                write_zr(cpu, rd, res, sf);
+            }
         }
-        write_zr(cpu, rd, res, sf);
         return Some(Ok(Step::Continue));
     }
 
@@ -824,14 +831,15 @@ fn exec_dp_immediate(cpu: &mut Cpu, pc: u64, instr: u32) -> Option<Result<Step, 
         }
         let a = read_zr_w(cpu, rn, sf);
         let b = read_zr_w(cpu, rm, sf);
+        // EXTR Rd, Rn, Rm, #lsb: concat = Rn:Rm (Rn high, Rm low), take bits [lsb + w - 1 : lsb].
         let result = if imms == 0 {
-            a
+            b
         } else if sf {
-            (a >> imms) | (b << (64 - imms))
+            (b >> imms) | (a << (64 - imms))
         } else {
             let a = a as u32;
             let b = b as u32;
-            ((a >> imms) | (b << (32 - imms))) as u64
+            ((b >> imms) | (a << (32 - imms))) as u64
         };
         write_zr(cpu, rd, result, sf);
         return Some(Ok(Step::Continue));
@@ -3081,11 +3089,24 @@ fn exec_vector_shift_immediate(
             Some(Ok(Step::Continue))
         }
         0x0A => {
-            // SHL (immediate): shift every lane left.
+            // SHL (U=0, immediate) / SLI (U=1, shift left and insert into Vd).
+            let dst_prev = if u == 1 { cpu.get_v_q(rd) } else { 0u128 };
+            let keep_mask = if shift == 0 {
+                0u64
+            } else if shift >= 64 {
+                mask
+            } else {
+                ((1u64 << shift) - 1) & mask
+            };
             let mut out = 0u128;
             for lane in 0..lanes {
                 let x = get_lane(a, lane, elem_bits);
-                let r = (x << shift) & mask;
+                let shifted = if shift >= elem_bits { 0 } else { (x << shift) & mask };
+                let r = if u == 1 {
+                    (get_lane(dst_prev, lane, elem_bits) & keep_mask) | shifted
+                } else {
+                    shifted
+                };
                 set_lane(&mut out, lane, elem_bits, r);
             }
             cpu.set_v_q(rd, out);
@@ -3264,6 +3285,7 @@ fn exec_scalar_dup_element(cpu: &mut Cpu, instr: u32) -> Result<Step, Fault> {
 }
 
 fn exec_vector_tbl(cpu: &mut Cpu, instr: u32) -> Result<Step, Fault> {
+    // ARMv8 TBL/TBX: Rd = TBL {Vn .. V(n+len-1)}, Vm (Rn is table base, Rm is indices).
     let q = bit(instr, 30) != 0;
     let rm = bits(instr, 20, 16);
     let len = bits(instr, 15, 14) as usize + 1;
@@ -3274,9 +3296,9 @@ fn exec_vector_tbl(cpu: &mut Cpu, instr: u32) -> Result<Step, Fault> {
     let total = len * 16;
     let mut tables: Vec<[u8; 16]> = Vec::with_capacity(len);
     for i in 0..len {
-        tables.push(cpu.get_v_q((rm as usize + i) as u32 & 31).to_le_bytes());
+        tables.push(cpu.get_v_q((rn as usize + i) as u32 & 31).to_le_bytes());
     }
-    let index = cpu.get_v_q(rn).to_le_bytes();
+    let index = cpu.get_v_q(rm).to_le_bytes();
     let old = cpu.get_v_q(rd).to_le_bytes();
     let mut out = [0u8; 16];
     for i in 0..nbytes {
@@ -3341,7 +3363,7 @@ fn exec_vector_ext(cpu: &mut Cpu, instr: u32) -> Result<Step, Fault> {
     let len = if q { 16 } else { 8 };
     for i in 0..len {
         let at = imm4 as usize + i;
-        out[i] = if at < 16 { vn[at] } else { vm[at - 16] };
+        out[i] = if at < len { vn[at] } else { vm[at - len] };
     }
     let word = u128::from_le_bytes(out);
     cpu.set_v_q(rd, if q { word } else { word & 0xFFFF_FFFF_FFFF_FFFF });
@@ -3647,11 +3669,11 @@ fn exec_vector_two_reg_misc(
             let v = get_lane(a, lane, elem_bits);
             let take = if opcode == 0x0A {
                 // MAXV
-                if u == 0 { sign_extend_bits(v, elem_bits) > sign_extend_bits(acc, elem_bits) }
+                if u == 0 { (sign_extend_bits(v, elem_bits) as i64) > (sign_extend_bits(acc, elem_bits) as i64) }
                 else { v > acc }
             } else {
                 // MINV
-                if u == 0 { sign_extend_bits(v, elem_bits) < sign_extend_bits(acc, elem_bits) }
+                if u == 0 { (sign_extend_bits(v, elem_bits) as i64) < (sign_extend_bits(acc, elem_bits) as i64) }
                 else { v < acc }
             };
             if take { acc = v; }
@@ -3664,7 +3686,11 @@ fn exec_vector_two_reg_misc(
             // REV64 (U=0) / REV32 (U=1): reverse elements within each 64/32-bit block.
             let elem_bits = 8u32 << size;
             let lanes = width_bits / elem_bits;
-            let block_lanes = (if u == 0 { 64 } else { 32 }) / elem_bits;
+            let block_bits = if u == 0 { 64 } else { 32 };
+            if elem_bits >= block_bits {
+                return None;
+            }
+            let block_lanes = block_bits / elem_bits;
             let mut out = 0u128;
             for lane in 0..lanes {
                 let base = (lane / block_lanes) * block_lanes;
@@ -3688,16 +3714,25 @@ fn exec_vector_two_reg_misc(
             Some(Ok(Step::Continue))
         }
         0x05 => {
-            // CNT (U=0) / NOT (U=1)
+            // CNT (U=0, size=00) / NOT (U=1, size=00) / RBIT (U=1, size=01)
+            let width_mask = if q { u128::MAX } else { 0xFFFF_FFFF_FFFF_FFFFu128 };
+            let nbytes = width_bits / 8;
             if u == 0 {
                 let mut out = 0u128;
-                for i in 0..16u32 {
+                for i in 0..nbytes {
                     let byte = get_lane(a, i, 8) as u8;
                     set_lane(&mut out, i, 8, byte.count_ones() as u64);
                 }
                 cpu.set_v_q(rd, out);
+            } else if size == 1 {
+                let mut out = 0u128;
+                for i in 0..nbytes {
+                    let byte = get_lane(a, i, 8) as u8;
+                    set_lane(&mut out, i, 8, byte.reverse_bits() as u64);
+                }
+                cpu.set_v_q(rd, out);
             } else {
-                cpu.set_v_q(rd, !a);
+                cpu.set_v_q(rd, (!a) & width_mask);
             }
             Some(Ok(Step::Continue))
         }
@@ -3721,7 +3756,7 @@ fn exec_vector_two_reg_misc(
             let mut out = 0u128;
             for lane in 0..lanes {
                 let x = get_lane(a, lane, elem_bits);
-                let hit = if u == 0 { x == 0 } else { (x as i64) <= 0 };
+                let hit = if u == 0 { x == 0 } else { (sign_extend_bits(x, elem_bits) as i64) <= 0 };
                 set_lane(&mut out, lane, elem_bits, if hit { mask } else { 0 });
             }
             cpu.set_v_q(rd, out);
@@ -4024,9 +4059,9 @@ fn exec_vector_three_same(
                 let x = get_lane(a, lane, elem_bits);
                 let y = get_lane(b, lane, elem_bits);
                 let true_lane = match (opcode, u) {
-                    (6, 0) => sign_extend_bits(x, elem_bits) > sign_extend_bits(y, elem_bits),
+                    (6, 0) => (sign_extend_bits(x, elem_bits) as i64) > (sign_extend_bits(y, elem_bits) as i64),
                     (6, 1) => x > y,
-                    (7, 0) => sign_extend_bits(x, elem_bits) >= sign_extend_bits(y, elem_bits),
+                    (7, 0) => (sign_extend_bits(x, elem_bits) as i64) >= (sign_extend_bits(y, elem_bits) as i64),
                     (7, 1) => x >= y,
                     _ => false,
                 };
@@ -4052,7 +4087,7 @@ fn exec_vector_three_same(
                     if sh >= elem_bits {
                         if u == 0 && (x >> (elem_bits - 1)) & 1 == 1 { mask } else { 0 }
                     } else if u == 0 {
-                        ((x as i64) >> sh) as u64 & mask
+                        ((sign_extend_bits(x, elem_bits) as i64) >> sh) as u64 & mask
                     } else {
                         x >> sh
                     }
@@ -4071,9 +4106,9 @@ fn exec_vector_three_same(
                 let x = get_lane(a, lane, elem_bits);
                 let y = get_lane(b, lane, elem_bits);
                 let pick_x = match (opcode, u) {
-                    (12, 0) => sign_extend_bits(x, elem_bits) >= sign_extend_bits(y, elem_bits),
+                    (12, 0) => (sign_extend_bits(x, elem_bits) as i64) >= (sign_extend_bits(y, elem_bits) as i64),
                     (12, 1) => x >= y,
-                    (13, 0) => sign_extend_bits(x, elem_bits) <= sign_extend_bits(y, elem_bits),
+                    (13, 0) => (sign_extend_bits(x, elem_bits) as i64) <= (sign_extend_bits(y, elem_bits) as i64),
                     (13, 1) => x <= y,
                     _ => false,
                 };
@@ -4375,7 +4410,8 @@ fn exec_fp_simd(
         return Some(exec_vector_tbl(cpu, instr));
     }
     // EXT: extract bytes from the concatenation of two vectors.
-    if (instr & 0xBF20_0000) == 0x2E00_0000 && (instr & 0x0000_0C00) == 0 {
+    // Encoding: 0 Q 101110 000 Rm 0 imm4 0 Rn Rd (bit 11 is part of imm4!).
+    if (instr & 0xBFE0_8400) == 0x2E00_0000 {
         return Some(exec_vector_ext(cpu, instr));
     }
     // AdvSIMD modified immediate and copy instructions.

@@ -351,7 +351,8 @@ fn bitfield_extract_insert_and_extr() {
     assert_eq!(cpu.x(5), 0xCDFF);
     assert_eq!(cpu.x(6), 0x1BC);
     let x2 = (-0x44i64) as u64;
-    assert_eq!(cpu.x(7), (x1 >> 4) | (x2 << 60));
+    // EXTR x7, x1, x2, #4: concat = x1:x2, extract bits [67:4] = (x2 >> 4) | (x1 << 60).
+    assert_eq!(cpu.x(7), (x2 >> 4) | (x1 << 60));
     assert_eq!(cpu.x(8), x1.rotate_right(8));
 }
 
@@ -832,4 +833,87 @@ fn unsupported_instruction_and_alignment_faults() {
     assert_eq!(fault.pc, base);
     assert_eq!(fault.opcode, 0xD53B_0000);
     assert!(matches!(fault.kind, FaultKind::Unsupported));
+}
+
+#[test]
+fn simd_crypto_regression_ext_tbl_sli_and_sp_logic() {
+    let base = 0x1000;
+    // 1) SLI v6.4s, v4.4s, #25 (0x6f395486) preserving low 25 bits of v6
+    // 2) USHR v6.4s, v4.4s, #7 (0x6f390486)
+    // 3) EXT v2.16b, v0.16b, v1.16b, #3 (odd imm4 -> bit 11 set)
+    // 4) TBL v3.16b, {v0.16b}, v1.16b (Rn=0 table, Rm=1 indices)
+    // 5) AND sp, x0, #0xfffffffffffffff0 (sf=1, opc=0, N=1, immr=4, imms=59, rn=0, rd=31)
+    let ext_v2_v0_v1_3 = 0x6E01_0000u32 | (3 << 11) | (0 << 5) | 2;
+    let tbl_v3_v0_v1 = 0x4E01_0000u32 | (0 << 5) | 3; // len=0 (1 reg), tbx=0
+    let ushr_v6_v4_7 = 0x6F39_0486u32;
+    let sli_v6_v4_25 = 0x6F39_5486u32;
+    let and_sp_align16 = 0x927C_EC00u32 | 31; // AND sp, x0, #~0xf
+    // 6) RBIT v5.16b, v4.16b (Q=1, U=1, size=01, opcode=00101, rn=4, rd=5)
+    let rbit_v5_v4 = 0x6E60_5885u32;
+    // 7) CMLE v7.4s, v4.4s, #0 (Q=1, U=1, size=10, opcode=01001, rn=4, rd=7)
+    let cmle_v7_v4 = 0x6EA0_9887u32;
+    let code = [
+        ushr_v6_v4_7,
+        sli_v6_v4_25,
+        ext_v2_v0_v1_3,
+        tbl_v3_v0_v1,
+        and_sp_align16,
+        rbit_v5_v4,
+        cmle_v7_v4,
+        NOP,
+    ];
+    let mut mem = GuestMemory::new();
+    map_code(&mut mem, base, &code);
+    let mut cpu = cpu_at(base);
+    cpu.set_x(0, 0x1234_5678_9ABC_DEF9);
+    cpu.set_sp(0x2000_0000);
+    let v0_bytes: [u8; 16] = [0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F];
+    let v1_bytes: [u8; 16] = [15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0];
+    cpu.set_v_q(0, u128::from_le_bytes(v0_bytes));
+    cpu.set_v_q(1, u128::from_le_bytes(v1_bytes));
+    let w0: u32 = 0x8765_4321;
+    let w1: u32 = 0x0000_0000;
+    let w2: u32 = 0xFFFF_FFFF; // -1 <= 0
+    let w3: u32 = 0x7FFF_FFFF; // +max > 0
+    let mut v4_bytes = [0u8; 16];
+    v4_bytes[0..4].copy_from_slice(&w0.to_le_bytes());
+    v4_bytes[4..8].copy_from_slice(&w1.to_le_bytes());
+    v4_bytes[8..12].copy_from_slice(&w2.to_le_bytes());
+    v4_bytes[12..16].copy_from_slice(&w3.to_le_bytes());
+    cpu.set_v_q(4, u128::from_le_bytes(v4_bytes));
+    cpu.set_v_q(6, u128::MAX); // ensure SLI preserves low 25 bits of USHR output, not old v6
+
+    step_n(&mut cpu, &mut mem, code.len() - 1);
+
+    // USHR #7 + SLI #25 == ROR(w, 7)
+    let v6 = cpu.get_v_q(6).to_le_bytes();
+    assert_eq!(u32::from_le_bytes(v6[0..4].try_into().unwrap()), w0.rotate_right(7));
+    assert_eq!(u32::from_le_bytes(v6[8..12].try_into().unwrap()), w2.rotate_right(7));
+    assert_eq!(u32::from_le_bytes(v6[12..16].try_into().unwrap()), w3.rotate_right(7));
+
+    // EXT #3
+    let v2 = cpu.get_v_q(2).to_le_bytes();
+    assert_eq!(&v2[..13], &v0_bytes[3..16]);
+    assert_eq!(&v2[13..16], &v1_bytes[0..3]);
+
+    // TBL {v0}, v1 (reverses v0)
+    let v3 = cpu.get_v_q(3).to_le_bytes();
+    let mut exp_tbl = v0_bytes;
+    exp_tbl.reverse();
+    assert_eq!(v3, exp_tbl);
+
+    // AND sp, x0, #~0xf
+    assert_eq!(cpu.sp, 0x1234_5678_9ABC_DEF0);
+
+    // RBIT bytewise
+    let v5 = cpu.get_v_q(5).to_le_bytes();
+    assert_eq!(v5[0], v4_bytes[0].reverse_bits());
+    assert_eq!(v5[15], v4_bytes[15].reverse_bits());
+
+    // CMLE #0 signed 32-bit
+    let v7 = cpu.get_v_q(7).to_le_bytes();
+    assert_eq!(u32::from_le_bytes(v7[0..4].try_into().unwrap()), 0xFFFF_FFFF); // -...
+    assert_eq!(u32::from_le_bytes(v7[4..8].try_into().unwrap()), 0xFFFF_FFFF); // 0
+    assert_eq!(u32::from_le_bytes(v7[8..12].try_into().unwrap()), 0xFFFF_FFFF); // -1
+    assert_eq!(u32::from_le_bytes(v7[12..16].try_into().unwrap()), 0x0000_0000); // +max
 }
