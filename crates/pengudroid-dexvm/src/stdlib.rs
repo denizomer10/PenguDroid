@@ -2365,7 +2365,17 @@ pub fn try_invoke_builtin(
         ("Landroid/content/pm/PackageManager;", "getPackageInfo") => {
             let pkg_val = args.get(1).cloned().unwrap_or(Value::Ref(None));
             let pi = heap.new_instance("Landroid/content/pm/PackageInfo;");
-            let ver = heap.new_string("1.0".into());
+            let ver = static_fields
+                .get("PENGUDROID_VERSION_NAME")
+                .cloned()
+                .unwrap_or_else(|| Value::Ref(Some(heap.new_string("1.0".into()))));
+            let ver_code = static_fields
+                .get("PENGUDROID_VERSION_CODE")
+                .and_then(|v| match v {
+                    Value::Int(i) => Some(*i),
+                    _ => None,
+                })
+                .unwrap_or(1);
             let app_info = heap.new_instance("Landroid/content/pm/ApplicationInfo;");
             let native_dir = static_fields
                 .get("PENGUDROID_NATIVE_LIB_DIR")
@@ -2387,8 +2397,8 @@ pub fn try_invoke_builtin(
             }
             if let Some(HeapObject::Instance { fields, .. }) = heap.get_mut(pi) {
                 fields.insert("packageName".into(), pkg_val);
-                fields.insert("versionName".into(), Value::Ref(Some(ver)));
-                fields.insert("versionCode".into(), Value::Int(1));
+                fields.insert("versionName".into(), ver);
+                fields.insert("versionCode".into(), Value::Int(ver_code));
                 fields.insert("applicationInfo".into(), Value::Ref(Some(app_info)));
             }
             Ok(BuiltinResult::Handled(Value::Ref(Some(pi))))

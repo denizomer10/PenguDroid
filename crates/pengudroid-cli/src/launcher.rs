@@ -603,7 +603,21 @@ fn asset_root(apk: &str, prefix: &Path, splits: &[String]) -> Option<PathBuf> {
 fn run_child(mut cmd: std::process::Command) -> i32 {
     match cmd.status() {
         Ok(s) if s.success() => 0,
-        Ok(s) => s.code().unwrap_or(1),
+        Ok(s) => {
+            if let Some(code) = s.code() {
+                code
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    let sig = s.signal().unwrap_or(0);
+                    eprintln!("pengudroid launch: child terminated by signal {sig}");
+                    128 + sig
+                }
+                #[cfg(not(unix))]
+                { 1 }
+            }
+        }
         Err(e) => {
             eprintln!("pengudroid launch: cannot start the guest: {e}");
             1
@@ -704,6 +718,7 @@ fn run_pengu_vm(apk_path: &str, split_paths: &[String], info: &ApkInfo, prefix: 
         }
     }
     vm.set_package_name(&info.package);
+    vm.set_app_version(info.version_name.as_deref(), info.version_code);
     vm.set_split_apks(split_paths);
     let lib_dir = prefix.join("lib");
     let arm64_dir = lib_dir.join("arm64");

@@ -58,6 +58,14 @@ fn trace_tick() -> bool {
     *V.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_TICK").is_some())
 }
 
+#[inline]
+fn trace_mb() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_MB").is_some())
+}
+
+static MB_TRACE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn use_jit() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
@@ -294,6 +302,12 @@ pub struct Runtime {
     futex_table: HashMap<u64, u64>,
     shared_sync: std::sync::Arc<crate::multicore::SharedSync>,
     shared_alloc: std::sync::Arc<crate::multicore::SharedAlloc>,
+    sdl_class_obj: u64,
+    sdl_touch_fn: u64,
+    sdl_mouse_fn: u64,
+    sdl_keydown_fn: u64,
+    sdl_keyup_fn: u64,
+    swap_frame_count: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -645,6 +659,12 @@ impl Runtime {
             futex_table: HashMap::new(),
             shared_sync: std::sync::Arc::new(crate::multicore::SharedSync::new()),
             shared_alloc: crate::multicore::SharedAlloc::new(0x2_0000_0000, 0x4000_0000),
+            sdl_class_obj: 0,
+            sdl_touch_fn: 0,
+            sdl_mouse_fn: 0,
+            sdl_keydown_fn: 0,
+            sdl_keyup_fn: 0,
+            swap_frame_count: 0,
         }
     }
 
@@ -1536,7 +1556,151 @@ impl Runtime {
         let (ret, fp) = self.gl_call(target, sig, &vals);
         cpu.set_x(0, ret);
         cpu.set_v_q(0, fp);
+        if name == "eglSwapBuffers" {
+            self.drain_x11_input(cpu);
+        }
         Ok(true)
+    }
+
+    fn x11_keycode_to_android(kc: i32) -> Option<i32> {
+        // Standard evdev+8 X11 keycodes on Linux
+        match kc {
+            111 => Some(19), // Up -> KEYCODE_DPAD_UP
+            116 => Some(20), // Down -> KEYCODE_DPAD_DOWN
+            113 => Some(21), // Left -> KEYCODE_DPAD_LEFT
+            114 => Some(22), // Right -> KEYCODE_DPAD_RIGHT
+            36 | 104 => Some(66), // Return / KP_Enter -> KEYCODE_ENTER
+            65 => Some(62), // Space -> KEYCODE_SPACE
+            9 => Some(4),   // Escape -> KEYCODE_BACK
+            22 => Some(67), // BackSpace -> KEYCODE_DEL
+            25 => Some(51), // W
+            38 => Some(29), // A
+            39 => Some(47), // S
+            40 => Some(32), // D
+            _ => None,
+        }
+    }
+
+    fn dispatch_sdl_mouse(&mut self, outer_sp: u64, button: i32, action: i32, px: f32, py: f32) {
+        let fn_ptr = self.sdl_mouse_fn;
+        if fn_ptr == 0 || self.jni_env == 0 {
+            return;
+        }
+        let mut sub = Cpu::new();
+        sub.set_sp((outer_sp.saturating_sub(0x4000)) & !0xF);
+        sub.set_x(0, self.jni_env);
+        sub.set_x(1, self.sdl_class_obj);
+        sub.set_x(2, button as u32 as u64);
+        sub.set_x(3, action as u32 as u64);
+        sub.set_x(4, 0); // relative = false
+        sub.set_v_q(0, px.to_bits() as u128);
+        sub.set_v_q(1, py.to_bits() as u128);
+        sub.pc = fn_ptr;
+        self.nested_depth += 1;
+        let res = self.run_function_inner(sub, 200_000, false);
+        self.nested_depth = self.nested_depth.saturating_sub(1);
+        if action == 0 || action == 1 {
+            eprintln!("[input-mouse] btn={button} action={action} ({px:.1},{py:.1}) -> {:?}", res.map(|(r, _)| r));
+        }
+    }
+
+    fn dispatch_sdl_touch(&mut self, outer_sp: u64, action: i32, nx: f32, ny: f32) {
+        let fn_ptr = self.sdl_touch_fn;
+        if fn_ptr == 0 || self.jni_env == 0 {
+            return;
+        }
+        let pressure = if action == 1 { 0.0f32 } else { 1.0f32 };
+        let mut sub = Cpu::new();
+        sub.set_sp((outer_sp.saturating_sub(0x4000)) & !0xF);
+        sub.set_x(0, self.jni_env);
+        sub.set_x(1, self.sdl_class_obj);
+        sub.set_x(2, 0); // touchDevId
+        sub.set_x(3, 0); // pointerFingerId
+        sub.set_x(4, action as u32 as u64);
+        sub.set_v_q(0, nx.to_bits() as u128);
+        sub.set_v_q(1, ny.to_bits() as u128);
+        sub.set_v_q(2, pressure.to_bits() as u128);
+        sub.pc = fn_ptr;
+        self.nested_depth += 1;
+        let res = self.run_function_inner(sub, 200_000, false);
+        self.nested_depth = self.nested_depth.saturating_sub(1);
+        if action == 0 || action == 1 {
+            eprintln!("[input-touch] action={action} ({nx:.3},{ny:.3}) -> {:?}", res.map(|(r, _)| r));
+        }
+    }
+
+    fn dispatch_sdl_key(&mut self, outer_sp: u64, down: bool, keycode: i32) {
+        let fn_ptr = if down { self.sdl_keydown_fn } else { self.sdl_keyup_fn };
+        if fn_ptr == 0 || self.jni_env == 0 {
+            return;
+        }
+        let mut sub = Cpu::new();
+        sub.set_sp((outer_sp.saturating_sub(0x4000)) & !0xF);
+        sub.set_x(0, self.jni_env);
+        sub.set_x(1, self.sdl_class_obj);
+        sub.set_x(2, keycode as u32 as u64);
+        sub.pc = fn_ptr;
+        self.nested_depth += 1;
+        let _ = self.run_function_inner(sub, 200_000, false);
+        self.nested_depth = self.nested_depth.saturating_sub(1);
+    }
+
+    fn drain_x11_input(&mut self, cpu: &mut Cpu) {
+        self.swap_frame_count += 1;
+        let frame = self.swap_frame_count;
+        let outer_sp = cpu.sp;
+        // Optional automated tap for headless/CI UI testing:
+        // PENGUDROID_TEST_CLICK_AT=frame:x:y (normalized 0.0..=1.0)
+        static TEST_CLICK: std::sync::OnceLock<Option<(u64, f32, f32)>> = std::sync::OnceLock::new();
+        if let Some((tf, tx, ty)) = *TEST_CLICK.get_or_init(|| {
+            let s = std::env::var("PENGUDROID_TEST_CLICK_AT").ok()?;
+            let mut it = s.split(':');
+            let f = it.next()?.parse().ok()?;
+            let x = it.next()?.parse().ok()?;
+            let y = it.next()?.parse().ok()?;
+            Some((f, x, y))
+        }) {
+            if frame == tf {
+                eprintln!("[input-test] click DOWN at frame={frame} ({tx:.3}, {ty:.3})");
+                self.dispatch_sdl_mouse(outer_sp, 1, 0, tx * 1280.0, ty * 720.0);
+                self.dispatch_sdl_touch(outer_sp, 0, tx, ty);
+            } else if frame == tf + 3 {
+                eprintln!("[input-test] click UP at frame={frame} ({tx:.3}, {ty:.3})");
+                self.dispatch_sdl_mouse(outer_sp, 1, 1, tx * 1280.0, ty * 720.0);
+                self.dispatch_sdl_touch(outer_sp, 1, tx, ty);
+            }
+        }
+        type PollFn = unsafe extern "C" fn(*mut i32, *mut i32, *mut f32, *mut f32) -> i32;
+        static POLL: std::sync::OnceLock<Option<PollFn>> = std::sync::OnceLock::new();
+        let Some(poll) = *POLL.get_or_init(|| unsafe {
+            let sym = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"pengudroid_gleshim_poll_x11_event\0".as_ptr() as *const libc::c_char,
+            );
+            if sym.is_null() { None } else { Some(std::mem::transmute::<*mut libc::c_void, PollFn>(sym)) }
+        }) else {
+            return;
+        };
+        let (mut kind, mut arg, mut nx, mut ny) = (0i32, 0i32, 0f32, 0f32);
+        while unsafe { poll(&mut kind, &mut arg, &mut nx, &mut ny) } != 0 {
+            match kind {
+                1 => {
+                    self.dispatch_sdl_mouse(outer_sp, arg.max(1), 0, nx * 1280.0, ny * 720.0);
+                    self.dispatch_sdl_touch(outer_sp, 0, nx, ny);
+                }
+                2 => {
+                    self.dispatch_sdl_mouse(outer_sp, arg.max(1), 1, nx * 1280.0, ny * 720.0);
+                    self.dispatch_sdl_touch(outer_sp, 1, nx, ny);
+                }
+                3 => {
+                    self.dispatch_sdl_mouse(outer_sp, 0, 2, nx * 1280.0, ny * 720.0);
+                    self.dispatch_sdl_touch(outer_sp, 2, nx, ny);
+                }
+                4 => if let Some(ak) = Self::x11_keycode_to_android(arg) { self.dispatch_sdl_key(outer_sp, true, ak); },
+                5 => if let Some(ak) = Self::x11_keycode_to_android(arg) { self.dispatch_sdl_key(outer_sp, false, ak); },
+                _ => {}
+            }
+        }
     }
 
 
@@ -1606,6 +1770,11 @@ impl Runtime {
         let mut jit_cache = JitCache::new();
         let jit_enabled = use_jit();
         let trace_tick = trace_tick();
+        let trace_mb = trace_mb();
+        let no_jit_min: u64 = std::env::var("PENGUDROID_NO_JIT_MIN")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(u64::MAX);
         let jit_stats = std::env::var_os("PENGUDROID_ARM64_JIT_STATS").is_some();
         let mem_stats = std::env::var_os("PENGUDROID_MEM_STATS").is_some();
         let mut mem_stats_last = std::time::Instant::now();
@@ -1746,6 +1915,51 @@ impl Runtime {
                     }
                 }
             }
+            if trace_mb && MB_TRACE_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                let pc = cpu.pc;
+                let tag = match pc {
+                    0x18056_8db8 => Some("QuickMatch/NetGameTest MB_HEADING"),
+                    0x1806b_5144 => Some("Store_MB_Error MB_HEADING"),
+                    0x1806c_e278 => Some("PosterCup_Resume MB_HEADING"),
+                    0x1806e_50ac => Some("Store_RedeemCode MB_HEADING"),
+                    0x1806f_ce64 => Some("Online_Error_Login MB_HEADING"),
+                    0x18071_9824 => Some("Tip_Heading MB_HEADING"),
+                    0x18073_e118 => Some("Disconnected MB_HEADING"),
+                    0x18078_753c => Some("RetryCancel MB_HEADING"),
+                    0x18085_7cd0 => Some("Generic MessageBoxes MB_HEADING"),
+                    0x18085_7748 => Some("MessageBoxes ref"),
+                    0x1808a_83d4 => Some("Language_%s ref"),
+                    0x180d7_e800 | 0x180d7_e8d0 | 0x180d7_e920 | 0x180d7_e940 | 0x180d7_e974 | 0x180d7_ebe0 | 0x180d7_ec0c => Some("ssl3_record_tls13 ERR"),
+                    _ => None,
+                };
+                    if let Some(t) = tag {
+                        let lr = cpu.x(30);
+                        let mut bt = String::new();
+                        for i in 0..8u64 {
+                            let v = self.memory.read_u64(cpu.sp + i * 8).unwrap_or(0);
+                            if (0x180000000..0x180d8e5b0).contains(&v) {
+                                bt.push_str(&format!(" sp+{}:0x{:x}", i*8, v - 0x180000000));
+                            }
+                        }
+                        let fp = cpu.x(29);
+                        let mut cur_fp = fp;
+                        for _ in 0..8 {
+                            if cur_fp < 0x100000 || cur_fp > 0x400000000 { break; }
+                            let next_fp = self.memory.read_u64(cur_fp).unwrap_or(0);
+                            let ret = self.memory.read_u64(cur_fp + 8).unwrap_or(0);
+                            if (0x180000000..0x180d8e5b0).contains(&ret) {
+                                bt.push_str(&format!(" >0x{:x}", ret - 0x180000000));
+                            }
+                            if next_fp <= cur_fp || next_fp - cur_fp > 0x100000 { break; }
+                            cur_fp = next_fp;
+                        }
+                        eprintln!(
+                            "[mb-trace] HIT {t} pc=0x{pc:x} lr=0x{lr:x} (off=0x{:x}) x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} bt=[{bt}]",
+                            lr.saturating_sub(0x180000000),
+                            cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3),
+                        );
+                    }
+            }
             steps_until_progress -= 1;
             if steps_until_progress == 0 {
                 steps_until_progress = 200_000;
@@ -1787,12 +2001,14 @@ impl Runtime {
                 }
                 return Ok((cpu.x(0), cpu.get_v_q(0)));
             }
+            let mb_armed = trace_mb && MB_TRACE_ARMED.load(std::sync::atomic::Ordering::Relaxed);
+            let jit_here = jit_enabled && cpu.pc < no_jit_min;
             let mut step_result = if profiling && step_index % 1024 == 0 {
                 let t0 = std::time::Instant::now();
                 let r = step(&mut cpu, &mut self.memory, &mut hooks);
                 prof_step_ns += (t0.elapsed().as_nanos() as u64) * 1024;
                 r
-            } else if jit_enabled && !trace_exit && !trace_progress && !trace_tick && jit_cache.try_run(&mut cpu, &mut self.memory) > 0 {
+            } else if jit_here && !trace_exit && !trace_progress && !trace_tick && !mb_armed && jit_cache.try_run(&mut cpu, &mut self.memory) > 0 {
                 Ok(Step::Continue)
             } else {
                 inst_cache.step_cached(&mut cpu, &mut self.memory, &mut hooks)
@@ -1800,9 +2016,9 @@ impl Runtime {
             // Fast inner burst loop: while executing straight inside the cached
             // guest code segment with no tracing/profiling active, hoist all
             // scheduler, SENTINEL, stub, and range checks out of the hot loop.
-            if !trace_exit && !trace_progress && !trace_tick && !profiling && !self.guest_ranges_dirty {
+            if !trace_exit && !trace_progress && !trace_tick && !mb_armed && !profiling && !self.guest_ranges_dirty && cpu.pc < no_jit_min {
                 let lo = self.last_guest_lo;
-                let hi = self.last_guest_hi;
+                let hi = self.last_guest_hi.min(no_jit_min);
                 if matches!(step_result, Ok(Step::Continue)) && cpu.pc >= lo && cpu.pc < hi && self.scheduling_active && self.nested_depth == 0 && !self.yield_requested {
                     let limit = if self.current_tid == 1 {
                         main_slice_limit()
@@ -2296,6 +2512,27 @@ impl Runtime {
                     let fn_ptr = self.memory.read_u64(at + 16).unwrap_or(0);
                     let name = self.read_guest_cstr(name_ptr, 1024);
                     let sig = self.read_guest_cstr(sig_ptr, 1024);
+                    match name.as_str() {
+                        "onNativeTouch" => {
+                            self.sdl_touch_fn = fn_ptr;
+                            self.sdl_class_obj = a[0];
+                            eprintln!("[input] registered SDL onNativeTouch fn=0x{fn_ptr:x} sig={sig}");
+                        }
+                        "onNativeMouse" => {
+                            self.sdl_mouse_fn = fn_ptr;
+                            self.sdl_class_obj = a[0];
+                            eprintln!("[input] registered SDL onNativeMouse fn=0x{fn_ptr:x} sig={sig}");
+                        }
+                        "onNativeKeyDown" => {
+                            self.sdl_keydown_fn = fn_ptr;
+                            self.sdl_class_obj = a[0];
+                        }
+                        "onNativeKeyUp" => {
+                            self.sdl_keyup_fn = fn_ptr;
+                            self.sdl_class_obj = a[0];
+                        }
+                        _ => {}
+                    }
                     let hn = self.keep_cstring(&name) as usize as *const std::ffi::c_char;
                     let hs = self.keep_cstring(&sig) as usize as *const std::ffi::c_char;
                     let shorty = descriptor_to_shorty(&sig);
@@ -2678,7 +2915,10 @@ impl Runtime {
         out
     }
 
-    fn scan_with(&mut self, input: &str, fmt: &str, va: &mut VaCursor) -> i32 {
+    fn scan_with<F>(&mut self, input: &str, fmt: &str, mut next_ptr: F) -> i32
+    where
+        F: FnMut(&GuestMemory) -> u64,
+    {
         let inp = input.as_bytes();
         let fb = fmt.as_bytes();
         let mut ip = 0usize;
@@ -2774,7 +3014,7 @@ impl Runtime {
                     let signed_val: i128 = if neg { -(val as i128) } else { val as i128 };
                     ip = p;
                     if !suppress {
-                        let ptr = va.next_gpr(&self.memory);
+                        let ptr = next_ptr(&self.memory);
                         let (len_bytes, store_val) = match long {
                             0 => (4u32, if conv == b'u' || conv == b'x' || conv == b'X' || conv == b'o' || conv == b'p' {
                                     signed_val as u32 as u64
@@ -2789,8 +3029,12 @@ impl Runtime {
                                     signed_val as i64 as u64
                                 }),
                         };
-                        let _ = self.memory.write_u64(ptr, store_val);
-                        let _ = len_bytes;
+                        match len_bytes {
+                            1 => { let _ = self.memory.write_u8(ptr, store_val as u8); }
+                            2 => { let _ = self.memory.write_u16(ptr, store_val as u16); }
+                            4 => { let _ = self.memory.write_u32(ptr, store_val as u32); }
+                            _ => { let _ = self.memory.write_u64(ptr, store_val); }
+                        }
                         assigned += 1;
                     }
                 }
@@ -2807,7 +3051,7 @@ impl Runtime {
                     let Ok(v) = text.parse::<f64>() else { break; };
                     ip = p;
                     if !suppress {
-                        let ptr = va.next_gpr(&self.memory);
+                        let ptr = next_ptr(&self.memory);
                         if long >= 3 {
                             let _ = self.memory.write_u64(ptr, v.to_bits());
                         } else {
@@ -2824,7 +3068,7 @@ impl Runtime {
                     if p == start { break; }
                     ip = p;
                     if !suppress {
-                        let ptr = va.next_gpr(&self.memory);
+                        let ptr = next_ptr(&self.memory);
                         let _ = self.memory.write_bytes(ptr, &inp[start..p]);
                         let _ = self.memory.write_u8(ptr + (p - start) as u64, 0);
                         assigned += 1;
@@ -2834,7 +3078,7 @@ impl Runtime {
                     let count = if width == usize::MAX { 1 } else { width };
                     if ip + count > inp.len() { break; }
                     if !suppress {
-                        let ptr = va.next_gpr(&self.memory);
+                        let ptr = next_ptr(&self.memory);
                         let _ = self.memory.write_bytes(ptr, &inp[ip..ip + count]);
                         assigned += 1;
                     }
@@ -2842,7 +3086,7 @@ impl Runtime {
                 }
                 b'n' => {
                     if !suppress {
-                        let ptr = va.next_gpr(&self.memory);
+                        let ptr = next_ptr(&self.memory);
                         let _ = self.memory.write_u32(ptr, ip as u32);
                     }
                 }
@@ -3083,22 +3327,15 @@ impl Runtime {
             }
             278 => {
                 // getrandom
-                let len = args[1] as usize;
-                let seed = (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let len = (args[1] as usize).min(1 << 20);
                 let mut bytes = vec![0u8; len];
-                let mut x = seed;
-                for b in &mut bytes {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    *b = x as u8;
+                let r = unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, len, args[2] as u32) };
+                if r >= 0 {
+                    let _ = self.memory.write_bytes(args[0], &bytes[..r as usize]);
+                    r as i64
+                } else {
+                    -1
                 }
-                let _ = self.memory.write_bytes(args[0], &bytes);
-                len as i64
             }
             160 => {
                 // uname
@@ -3235,6 +3472,18 @@ impl Runtime {
         let prefix = std::env::var("PENGUDROID_PREFIX").ok().map(std::path::PathBuf::from);
         let files_root = prefix.as_ref().map(|x| x.join("files"));
         if p.is_absolute() {
+            if path.ends_with("/ssl/cert.pem") || path == "/etc/ssl/certs/ca-certificates.crt" {
+                let host_ca = std::path::PathBuf::from("/etc/ssl/certs/ca-certificates.crt");
+                if host_ca.exists() {
+                    return host_ca;
+                }
+            }
+            if path.ends_with("/ssl/certs") || path.starts_with("/system/etc/security/cacerts") {
+                let host_dir = std::path::PathBuf::from("/etc/ssl/certs");
+                if host_dir.exists() {
+                    return host_dir;
+                }
+            }
             if p.exists() {
                 return p;
             }
@@ -3642,10 +3891,23 @@ impl Runtime {
         } else {
             unsafe { libc::poll(host_fds.as_mut_ptr(), host_fds.len() as libc::nfds_t, poll_timeout) }
         };
-        if r > 0 {
+        if r >= 0 {
+            if r > 0 {
+                for (i, pfd) in host_fds.iter().enumerate() {
+                    if pfd.revents != 0 && trace_mb() {
+                        static POLL_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let n = POLL_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 20 {
+                            let gfd = self.memory.read_u32(fds_p + (i as u64) * 8).unwrap_or(0);
+                            eprintln!("[net-trace] poll ready gfd={gfd} ev=0x{:x} rev=0x{:x}", pfd.events, pfd.revents);
+                        }
+                    }
+                }
+            }
             for (i, pfd) in host_fds.iter().enumerate() {
                 let at = fds_p + (i as u64) * 8;
-                let _ = self.memory.write_u16(at + 6, pfd.revents as u16);
+                let rev = if r > 0 { pfd.revents as u16 } else { 0 };
+                let _ = self.memory.write_u16(at + 6, rev);
             }
         }
         if r == 0 && others {
@@ -4348,6 +4610,9 @@ impl Runtime {
                     let gfd = self.next_fd;
                     self.next_fd += 1;
                     self.files.insert(gfd, f);
+                    if trace_mb() {
+                        eprintln!("[net-trace] socket(dom={domain}, ty={ty}, proto={protocol}) -> gfd={gfd} (hfd={hfd})");
+                    }
                     cpu.set_x(0, gfd as u64);
                 }
             }
@@ -4372,6 +4637,9 @@ impl Runtime {
                         let _ = self.memory.write_u32(fds_p, guest_fds[0] as u32);
                         let _ = self.memory.write_u32(fds_p + 4, guest_fds[1] as u32);
                     }
+                    if trace_mb() {
+                        eprintln!("[net-trace] socketpair(dom={domain}, ty={ty}) -> [{}, {}]", guest_fds[0], guest_fds[1]);
+                    }
                     cpu.set_x(0, 0);
                 } else {
                     cpu.set_x(0, (-1i64) as u64);
@@ -4383,8 +4651,9 @@ impl Runtime {
                 let len = gpr[2] as usize;
                 let hfd = self.host_fd_of(fd);
                 let mut res: i64 = -1;
+                let mut family: u16 = 0;
                 if hfd >= 0 && addr != 0 {
-                    let family = self.memory.read_u16(addr).unwrap_or(0);
+                    family = self.memory.read_u16(addr).unwrap_or(0);
                     if family == 1 {
                         // AF_UNIX
                         let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -4405,20 +4674,41 @@ impl Runtime {
                         sa.sin_family = libc::AF_INET as libc::sa_family_t;
                         sa.sin_port = self.memory.read_u16(addr + 2).unwrap_or(0);
                         sa.sin_addr.s_addr = self.memory.read_u32(addr + 4).unwrap_or(0);
+                        if trace_mb() {
+                            let ip = sa.sin_addr.s_addr.to_ne_bytes();
+                            let port = u16::from_be(sa.sin_port);
+                            eprintln!("[net-trace] {name}(fd={fd}, {}.{}.{}.{}:{port})", ip[0], ip[1], ip[2], ip[3]);
+                        }
                         res = if name == "connect" {
                             (unsafe { libc::connect(hfd, &sa as *const libc::sockaddr_in as *const libc::sockaddr, 16) }) as i64
                         } else {
                             (unsafe { libc::bind(hfd, &sa as *const libc::sockaddr_in as *const libc::sockaddr, 16) }) as i64
                         };
+                    } else if family == 10 && len >= 28 {
+                        let bytes = self.guest_bytes(addr, 28);
+                        res = if name == "connect" {
+                            (unsafe { libc::connect(hfd, bytes.as_ptr() as *const libc::sockaddr, 28) }) as i64
+                        } else {
+                            (unsafe { libc::bind(hfd, bytes.as_ptr() as *const libc::sockaddr, 28) }) as i64
+                        };
                     } else {
+                        if trace_mb() {
+                            eprintln!("[net-trace] {name}(fd={fd}, family={family}, len={len}) UNSUPPORTED");
+                        }
                         res = -97; // EAFNOSUPPORT
                     }
                 }
                 if res < 0 {
                     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(111);
+                    if trace_mb() {
+                        eprintln!("[net-trace] {name}(fd={fd}, family={family}) FAILED res={res} errno={e}");
+                    }
                     let _ = self.memory.write_u32(self.errno_addr, e as u32);
                     cpu.set_x(0, (-1i64) as u64);
                 } else {
+                    if trace_mb() {
+                        eprintln!("[net-trace] {name}(fd={fd}, family={family}) OK");
+                    }
                     cpu.set_x(0, 0);
                 }
             }
@@ -4453,38 +4743,172 @@ impl Runtime {
                 let bufp = gpr[1];
                 let count = (gpr[2] as usize).min(64 << 20);
                 let bytes = self.memory.read_slice(bufp, count).unwrap_or_default();
-                let mut written = 0usize;
+                let mut written: isize = -1;
+                let mut err_code: Option<i32> = None;
                 if fd >= 64 {
                     if let Some(f) = self.files.get_mut(&fd) {
-                        match f.write(&bytes) { Ok(n) => written = n, Err(_) => {} }
+                        match f.write(&bytes) {
+                            Ok(n) => written = n as isize,
+                            Err(e) => err_code = e.raw_os_error(),
+                        }
+                    } else {
+                        err_code = Some(9); // EBADF
                     }
+                } else {
+                    err_code = Some(9);
                 }
-                cpu.set_x(0, written as u64);
+                if let Some(e) = err_code {
+                    let _ = self.memory.write_u32(self.errno_addr, e as u32);
+                    if trace_mb() { eprintln!("[net-trace] {name}(fd={fd}, len={count}) ERR errno={e}"); }
+                    cpu.set_x(0, (-1i64) as u64);
+                } else {
+                    if trace_mb() { eprintln!("[net-trace] {name}(fd={fd}, len={count}) -> {written}"); }
+                    cpu.set_x(0, written as u64);
+                }
             }
             "recv" | "recvfrom" => {
                 let fd = gpr[0] as i32;
                 let bufp = gpr[1];
                 let count = (gpr[2] as usize).min(64 << 20);
                 let mut data = vec![0u8; count];
-                let mut done = 0usize;
+                let mut done: isize = -1;
+                let mut err_code: Option<i32> = None;
                 if fd >= 64 {
                     if let Some(f) = self.files.get_mut(&fd) {
-                        match f.read(&mut data) { Ok(n) => done = n, Err(_) => {} }
+                        match f.read(&mut data) {
+                            Ok(n) => done = n as isize,
+                            Err(e) => err_code = e.raw_os_error(),
+                        }
+                    } else {
+                        err_code = Some(9);
+                    }
+                } else {
+                    err_code = Some(9);
+                }
+                if let Some(e) = err_code {
+                    let _ = self.memory.write_u32(self.errno_addr, e as u32);
+                    if trace_mb() { eprintln!("[net-trace] {name}(fd={fd}, len={count}) ERR errno={e}"); }
+                    cpu.set_x(0, (-1i64) as u64);
+                } else {
+                    if done > 0 { let _ = self.memory.write_bytes(bufp, &data[..done as usize]); }
+                    if trace_mb() { eprintln!("[net-trace] {name}(fd={fd}, len={count}) -> {done}"); }
+                    cpu.set_x(0, done as u64);
+                }
+            }
+            "setsockopt" => {
+                let hfd = self.host_fd_of(gpr[0] as i32);
+                let level = gpr[1] as i32;
+                let optname = gpr[2] as i32;
+                let optval = gpr[3];
+                let optlen = gpr[4] as libc::socklen_t;
+                if hfd < 0 {
+                    let _ = self.memory.write_u32(self.errno_addr, 9);
+                    cpu.set_x(0, (-1i64) as u64);
+                } else {
+                    let mut buf = if optval != 0 && optlen > 0 && optlen <= 256 {
+                        self.guest_bytes(optval, optlen as usize)
+                    } else {
+                        Vec::new()
+                    };
+                    let r = unsafe {
+                        libc::setsockopt(
+                            hfd,
+                            level,
+                            optname,
+                            if buf.is_empty() { std::ptr::null() } else { buf.as_mut_ptr() as *const libc::c_void },
+                            optlen,
+                        )
+                    };
+                    if r < 0 {
+                        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
+                        let _ = self.memory.write_u32(self.errno_addr, e as u32);
+                        cpu.set_x(0, (-1i64) as u64);
+                    } else {
+                        cpu.set_x(0, 0);
                     }
                 }
-                if done > 0 { let _ = self.memory.write_bytes(bufp, &data[..done]); }
-                cpu.set_x(0, done as u64);
             }
-            "setsockopt" => cpu.set_x(0, 0),
             "getsockopt" => {
-                if gpr[3] != 0 { let _ = self.memory.write_u32(gpr[3], 0); }
-                if gpr[4] != 0 { let _ = self.memory.write_u32(gpr[4], 4); }
-                cpu.set_x(0, 0);
+                let hfd = self.host_fd_of(gpr[0] as i32);
+                let level = gpr[1] as i32;
+                let optname = gpr[2] as i32;
+                let optval = gpr[3];
+                let optlen_p = gpr[4];
+                if hfd < 0 {
+                    let _ = self.memory.write_u32(self.errno_addr, 9);
+                    cpu.set_x(0, (-1i64) as u64);
+                } else {
+                    let mut olen: libc::socklen_t = if optlen_p != 0 {
+                        self.memory.read_u32(optlen_p).unwrap_or(4).min(256)
+                    } else {
+                        0
+                    };
+                    let mut buf = vec![0u8; olen as usize];
+                    let r = unsafe {
+                        libc::getsockopt(
+                            hfd,
+                            level,
+                            optname,
+                            if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() as *mut libc::c_void },
+                            &mut olen,
+                        )
+                    };
+                    if r < 0 {
+                        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
+                        let _ = self.memory.write_u32(self.errno_addr, e as u32);
+                        cpu.set_x(0, (-1i64) as u64);
+                    } else {
+                        if optval != 0 && olen > 0 {
+                            let n = (olen as usize).min(buf.len());
+                            let _ = self.memory.write_bytes(optval, &buf[..n]);
+                        }
+                        if optlen_p != 0 {
+                            let _ = self.memory.write_u32(optlen_p, olen);
+                        }
+                        if trace_mb() && optname == 4 {
+                            let val = if buf.len() >= 4 { i32::from_ne_bytes(buf[..4].try_into().unwrap()) } else { 0 };
+                            eprintln!("[net-trace] getsockopt(fd={}, SO_ERROR) -> {val}", gpr[0] as i32);
+                        }
+                        cpu.set_x(0, 0);
+                    }
+                }
             }
             "getsockname" | "getpeername" => {
-                if gpr[1] != 0 { let _ = self.memory.write_u16(gpr[1], 1); }
-                if gpr[2] != 0 { let _ = self.memory.write_u32(gpr[2], 2); }
-                cpu.set_x(0, 0);
+                let hfd = self.host_fd_of(gpr[0] as i32);
+                let addr_p = gpr[1];
+                let len_p = gpr[2];
+                if hfd < 0 {
+                    let _ = self.memory.write_u32(self.errno_addr, 9);
+                    cpu.set_x(0, (-1i64) as u64);
+                } else {
+                    let mut slen: libc::socklen_t = if len_p != 0 {
+                        self.memory.read_u32(len_p).unwrap_or(128).min(128)
+                    } else {
+                        128
+                    };
+                    let mut buf = [0u8; 128];
+                    let r = unsafe {
+                        if name == "getsockname" {
+                            libc::getsockname(hfd, buf.as_mut_ptr() as *mut libc::sockaddr, &mut slen)
+                        } else {
+                            libc::getpeername(hfd, buf.as_mut_ptr() as *mut libc::sockaddr, &mut slen)
+                        }
+                    };
+                    if r < 0 {
+                        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
+                        let _ = self.memory.write_u32(self.errno_addr, e as u32);
+                        cpu.set_x(0, (-1i64) as u64);
+                    } else {
+                        if addr_p != 0 && slen > 0 {
+                            let n = (slen as usize).min(buf.len());
+                            let _ = self.memory.write_bytes(addr_p, &buf[..n]);
+                        }
+                        if len_p != 0 {
+                            let _ = self.memory.write_u32(len_p, slen);
+                        }
+                        cpu.set_x(0, 0);
+                    }
+                }
             }
             "poll" | "ppoll" => {
                 let timeout_ms: i32 = if name == "poll" {
@@ -4787,22 +5211,102 @@ impl Runtime {
                 cpu.set_x(0, total as u64);
             }
             "localtime_r" | "gmtime_r" => {
+                let timep = gpr[0];
                 let result = gpr[1];
-                if result != 0 {
-                    let _ = self.memory.write_bytes(result, &[0u8; 56]);
+                if timep == 0 || result == 0 {
+                    cpu.set_x(0, 0);
+                } else {
+                    let t = self.memory.read_u64(timep).unwrap_or(0) as libc::time_t;
+                    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+                    let ret = unsafe {
+                        if name == "localtime_r" {
+                            libc::localtime_r(&t, &mut tm)
+                        } else {
+                            libc::gmtime_r(&t, &mut tm)
+                        }
+                    };
+                    if ret.is_null() {
+                        cpu.set_x(0, 0);
+                    } else {
+                        let zone_str = if !tm.tm_zone.is_null() {
+                            unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }.to_bytes().to_vec()
+                        } else {
+                            b"UTC".to_vec()
+                        };
+                        let zone_g = self.alloc_guest(zone_str.len() as u64 + 1, 1).unwrap_or(0);
+                        if zone_g != 0 {
+                            let _ = self.memory.write_bytes(zone_g, &zone_str);
+                            let _ = self.memory.write_u8(zone_g + zone_str.len() as u64, 0);
+                        }
+                        let _ = self.memory.write_u32(result, tm.tm_sec as u32);
+                        let _ = self.memory.write_u32(result + 4, tm.tm_min as u32);
+                        let _ = self.memory.write_u32(result + 8, tm.tm_hour as u32);
+                        let _ = self.memory.write_u32(result + 12, tm.tm_mday as u32);
+                        let _ = self.memory.write_u32(result + 16, tm.tm_mon as u32);
+                        let _ = self.memory.write_u32(result + 20, tm.tm_year as u32);
+                        let _ = self.memory.write_u32(result + 24, tm.tm_wday as u32);
+                        let _ = self.memory.write_u32(result + 28, tm.tm_yday as u32);
+                        let _ = self.memory.write_u32(result + 32, tm.tm_isdst as u32);
+                        let _ = self.memory.write_u32(result + 36, 0);
+                        let _ = self.memory.write_u64(result + 40, tm.tm_gmtoff as u64);
+                        let _ = self.memory.write_u64(result + 48, zone_g);
+                        cpu.set_x(0, result);
+                    }
                 }
-                cpu.set_x(0, result);
             }
             "mktime" => {
-                cpu.set_x(0, 0);
+                let tmp = gpr[0];
+                if tmp == 0 {
+                    cpu.set_x(0, (-1i64) as u64);
+                } else {
+                    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+                    tm.tm_sec = self.memory.read_u32(tmp).unwrap_or(0) as i32;
+                    tm.tm_min = self.memory.read_u32(tmp + 4).unwrap_or(0) as i32;
+                    tm.tm_hour = self.memory.read_u32(tmp + 8).unwrap_or(0) as i32;
+                    tm.tm_mday = self.memory.read_u32(tmp + 12).unwrap_or(0) as i32;
+                    tm.tm_mon = self.memory.read_u32(tmp + 16).unwrap_or(0) as i32;
+                    tm.tm_year = self.memory.read_u32(tmp + 20).unwrap_or(0) as i32;
+                    tm.tm_wday = self.memory.read_u32(tmp + 24).unwrap_or(0) as i32;
+                    tm.tm_yday = self.memory.read_u32(tmp + 28).unwrap_or(0) as i32;
+                    tm.tm_isdst = self.memory.read_u32(tmp + 32).unwrap_or(0) as i32;
+                    let t = unsafe { libc::mktime(&mut tm) };
+                    let _ = self.memory.write_u32(tmp + 24, tm.tm_wday as u32);
+                    let _ = self.memory.write_u32(tmp + 28, tm.tm_yday as u32);
+                    let _ = self.memory.write_u32(tmp + 32, tm.tm_isdst as u32);
+                    cpu.set_x(0, t as u64);
+                }
             }
             "strftime" | "strftime_l" => {
                 let buf = gpr[0];
-                let max = gpr[1] as usize;
-                if buf != 0 && max > 0 {
-                    let _ = self.memory.write_u8(buf, 0);
+                let max = (gpr[1] as usize).min(4096);
+                let fmt_p = gpr[2];
+                let tmp = gpr[3];
+                if buf == 0 || max == 0 || fmt_p == 0 || tmp == 0 {
+                    if buf != 0 && max > 0 { let _ = self.memory.write_u8(buf, 0); }
+                    cpu.set_x(0, 0);
+                } else {
+                    let fmt = self.read_guest_cstr(fmt_p, 256);
+                    let fmt_c = std::ffi::CString::new(fmt).unwrap_or_default();
+                    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+                    tm.tm_sec = self.memory.read_u32(tmp).unwrap_or(0) as i32;
+                    tm.tm_min = self.memory.read_u32(tmp + 4).unwrap_or(0) as i32;
+                    tm.tm_hour = self.memory.read_u32(tmp + 8).unwrap_or(0) as i32;
+                    tm.tm_mday = self.memory.read_u32(tmp + 12).unwrap_or(0) as i32;
+                    tm.tm_mon = self.memory.read_u32(tmp + 16).unwrap_or(0) as i32;
+                    tm.tm_year = self.memory.read_u32(tmp + 20).unwrap_or(0) as i32;
+                    tm.tm_wday = self.memory.read_u32(tmp + 24).unwrap_or(0) as i32;
+                    tm.tm_yday = self.memory.read_u32(tmp + 28).unwrap_or(0) as i32;
+                    tm.tm_isdst = self.memory.read_u32(tmp + 32).unwrap_or(0) as i32;
+                    tm.tm_gmtoff = self.memory.read_u64(tmp + 40).unwrap_or(0) as libc::c_long;
+                    let mut out = vec![0u8; max];
+                    let n = unsafe { libc::strftime(out.as_mut_ptr() as *mut libc::c_char, max, fmt_c.as_ptr(), &tm) };
+                    if n > 0 {
+                        let _ = self.memory.write_bytes(buf, &out[..n + 1]);
+                    } else {
+                        let _ = self.memory.write_u8(buf, 0);
+                    }
+                    cpu.set_x(0, n as u64);
                 }
-                cpu.set_x(0, 0);
             }
             "statfs" | "statvfs" => {
                 let buf = gpr[1];
@@ -5359,6 +5863,11 @@ impl Runtime {
                     }
                     None => -1,
                 };
+                if trace_mb() && (offset == 35365103 || offset == 35359423) {
+                    if !MB_TRACE_ARMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("[mb-trace] ARMED on Assets.apf seek offset={offset}");
+                    }
+                }
                 if std::env::var_os("PENGUDROID_ARM64_TRACE_ASSETS").is_some() {
                     let (nm, pos_after) = self.assets_map.get(&asset).map(|st| (st.name.clone(), st.pos)).unwrap_or_default();
                     eprintln!("[asset-trace] seek {nm} off={offset} whence={whence} -> pos={pos_after} res={res}");
@@ -5489,6 +5998,9 @@ impl Runtime {
             }
             "close" => {
                 let fd = gpr[0] as i32;
+                if trace_mb() && fd >= 72 {
+                    eprintln!("[net-trace] close(fd={fd})");
+                }
                 if self.files.remove(&fd).is_some() {
                     self.file_eof.remove(&fd);
                     cpu.set_x(0, 0);
@@ -5505,32 +6017,37 @@ impl Runtime {
                 let count = (gpr[2] as usize).min(64 << 20);
                 let mut data = vec![0u8; count];
                 let mut done = 0usize;
+                let mut err_code: Option<i32> = None;
+                let mut saw_eof = false;
                 if fd >= 64 {
                     if let Some(f) = self.files.get_mut(&fd) {
-                        while done < count {
-                            match f.read(&mut data[done..count]) {
-                                Ok(0) => break,
-                                Ok(n) => done += n,
-                                Err(_) => break,
-                            }
+                        match f.read(&mut data[..count]) {
+                            Ok(0) => saw_eof = true,
+                            Ok(n) => done = n,
+                            Err(e) => err_code = e.raw_os_error(),
                         }
+                    } else {
+                        err_code = Some(9); // EBADF
                     }
                 } else if fd == 0 {
                     let mut stdin = std::io::stdin().lock();
-                    while done < count {
-                        match stdin.read(&mut data[done..count]) {
-                            Ok(0) => break,
-                            Ok(n) => done += n,
-                            Err(_) => break,
-                        }
+                    match stdin.read(&mut data[..count]) {
+                        Ok(0) => saw_eof = true,
+                        Ok(n) => done = n,
+                        Err(e) => err_code = e.raw_os_error(),
                     }
+                } else {
+                    err_code = Some(9);
                 }
-                if fd >= 64 && done < count { self.file_eof.insert(fd); }
-                if done > 0 { let _ = self.memory.write_bytes(bufp, &data[..done]); }
-                if (fd < 0) || (fd >= 3 && fd < 64 && !self.files.contains_key(&fd)) {
-                    let _ = self.memory.write_u32(self.errno_addr, 9);
+                if trace_mb() && fd >= 72 {
+                    eprintln!("[net-trace] read(fd={fd}, len={count}) -> done={done} eof={saw_eof} err={err_code:?}");
+                }
+                if fd >= 64 && saw_eof { self.file_eof.insert(fd); }
+                if let Some(e) = err_code {
+                    let _ = self.memory.write_u32(self.errno_addr, e as u32);
                     cpu.set_x(0, (-1i64) as u64);
                 } else {
+                    if done > 0 { let _ = self.memory.write_bytes(bufp, &data[..done]); }
                     cpu.set_x(0, done as u64);
                 }
             }
@@ -5540,16 +6057,38 @@ impl Runtime {
                 let count = (gpr[2] as usize).min(64 << 20);
                 let bytes = self.memory.read_slice(bufp, count).unwrap_or_default();
                 let mut written = 0usize;
+                let mut err_code: Option<i32> = None;
                 if fd >= 64 {
                     if let Some(f) = self.files.get_mut(&fd) {
-                        if f.write_all(&bytes).is_ok() { written = bytes.len(); }
+                        match f.write(&bytes) {
+                            Ok(n) => written = n,
+                            Err(e) => err_code = e.raw_os_error(),
+                        }
+                    } else {
+                        err_code = Some(9);
                     }
                 } else if fd == 2 {
-                    if std::io::stderr().write_all(&bytes).is_ok() { written = bytes.len(); }
+                    match std::io::stderr().write(&bytes) {
+                        Ok(n) => written = n,
+                        Err(e) => err_code = e.raw_os_error(),
+                    }
                 } else if fd == 1 {
-                    if std::io::stdout().write_all(&bytes).is_ok() { written = bytes.len(); }
+                    match std::io::stdout().write(&bytes) {
+                        Ok(n) => written = n,
+                        Err(e) => err_code = e.raw_os_error(),
+                    }
+                } else {
+                    err_code = Some(9);
                 }
-                if written == 0 && !bytes.is_empty() && (fd >= 3 && fd < 64) {
+                if trace_mb() && fd >= 72 {
+                    if count == 7 && bytes.len() == 7 {
+                        eprintln!("[net-trace] write(fd={fd}, len={count}) -> {written} err={err_code:?} bytes={:02x?}", &bytes[..]);
+                    } else {
+                        eprintln!("[net-trace] write(fd={fd}, len={count}) -> {written} err={err_code:?}");
+                    }
+                }
+                if let Some(e) = err_code {
+                    let _ = self.memory.write_u32(self.errno_addr, e as u32);
                     cpu.set_x(0, (-1i64) as u64);
                 } else {
                     cpu.set_x(0, written as u64);
@@ -5657,6 +6196,18 @@ impl Runtime {
                         }
                     } else {
                         res = minfd as i64;
+                    }
+                } else if valid && fd >= 64 && matches!(cmd, libc::F_GETFD | libc::F_SETFD | libc::F_GETFL | libc::F_SETFL) {
+                    let hfd = self.host_fd_of(fd);
+                    if hfd >= 0 {
+                        let r = unsafe { libc::fcntl(hfd, cmd, gpr[2] as libc::c_int) };
+                        if r < 0 {
+                            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
+                            let _ = self.memory.write_u32(self.errno_addr, e as u32);
+                            res = -1;
+                        } else {
+                            res = r as i64;
+                        }
                     }
                 }
                 cpu.set_x(0, res as u64);
@@ -6001,11 +6552,27 @@ impl Runtime {
             "android_log_id_to_name" => {
                 cpu.set_x(0, 0);
             }
-            "vsscanf" | "__isoc99_vsscanf" | "sscanf" | "__isoc99_sscanf" => {
+            "vsscanf" | "__isoc99_vsscanf" => {
                 let input = self.read_guest_cstr(gpr[0], 1 << 20);
                 let fmt = self.read_guest_cstr(gpr[1], 4096);
                 let mut va = VaCursor::read(&self.memory, gpr[2]);
-                let n = self.scan_with(&input, &fmt, &mut va);
+                let n = self.scan_with(&input, &fmt, |mem| va.next_gpr(mem));
+                cpu.set_x(0, n as i64 as u64);
+            }
+            "sscanf" | "__isoc99_sscanf" => {
+                let input = self.read_guest_cstr(gpr[0], 1 << 20);
+                let fmt = self.read_guest_cstr(gpr[1], 4096);
+                let mut ai = 2usize;
+                let sp = cpu.sp;
+                let n = self.scan_with(&input, &fmt, |mem| {
+                    let v = if ai < 8 {
+                        gpr[ai]
+                    } else {
+                        mem.read_u64(sp.wrapping_add(((ai - 8) * 8) as u64)).unwrap_or(0)
+                    };
+                    ai += 1;
+                    v
+                });
                 cpu.set_x(0, n as i64 as u64);
             }
 
@@ -6727,15 +7294,30 @@ impl Runtime {
                 }
                 let node_c = if node_g != 0 { std::ffi::CString::new(node).ok() } else { None };
                 let service_c = if service_g != 0 { std::ffi::CString::new(service).ok() } else { None };
+                type GaiFn = unsafe extern "C" fn(
+                    *const libc::c_char,
+                    *const libc::c_char,
+                    *const libc::addrinfo,
+                    *mut *mut libc::addrinfo,
+                ) -> libc::c_int;
+                static REAL_GAI: OnceLock<Option<GaiFn>> = OnceLock::new();
+                let real_gai = *REAL_GAI.get_or_init(|| unsafe {
+                    let p = libc::dlsym(libc::RTLD_NEXT, b"getaddrinfo\0".as_ptr() as *const libc::c_char);
+                    if p.is_null() { None } else { Some(std::mem::transmute::<*mut libc::c_void, GaiFn>(p)) }
+                });
                 let mut host_res: *mut libc::addrinfo = std::ptr::null_mut();
                 let rc = unsafe {
-                    libc::getaddrinfo(
+                    let f = real_gai.unwrap_or(libc::getaddrinfo);
+                    f(
                         node_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
                         service_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
                         &hints,
                         &mut host_res,
                     )
                 };
+                if trace_mb() {
+                    eprintln!("[net-trace] getaddrinfo(node={:?}, svc={:?}) -> rc={rc}", node_c, service_c);
+                }
                 if rc != 0 {
                     cpu.set_x(0, rc as i64 as u64);
                 } else {
@@ -6771,9 +7353,14 @@ impl Runtime {
                         let _ = self.memory.write_u32(ai + 8, entry.ai_socktype as u32);
                         let _ = self.memory.write_u32(ai + 12, entry.ai_protocol as u32);
                         let _ = self.memory.write_u32(ai + 16, entry.ai_addrlen as u32);
-                        let _ = self.memory.write_u64(ai + 24, addr_guest);
-                        let _ = self.memory.write_u64(ai + 32, canon_guest);
+                        // Android Bionic struct addrinfo (netdb.h) swaps ai_canonname (24)
+                        // and ai_addr (32) compared to Linux glibc.
+                        let _ = self.memory.write_u64(ai + 24, canon_guest);
+                        let _ = self.memory.write_u64(ai + 32, addr_guest);
                         let _ = self.memory.write_u64(ai + 40, 0);
+                        if trace_mb() {
+                            eprintln!("[net-trace]   ai=0x{ai:x} fam={} type={} proto={} addrlen={} canon=0x{canon_guest:x} addr=0x{addr_guest:x} bytes={:02x?}", entry.ai_family, entry.ai_socktype, entry.ai_protocol, entry.ai_addrlen, &addr_bytes[..addr_bytes.len().min(16)]);
+                        }
                         if first_guest == 0 { first_guest = ai; }
                         if prev_guest != 0 {
                             let _ = self.memory.write_u64(prev_guest + 40, ai);
@@ -6781,7 +7368,16 @@ impl Runtime {
                         prev_guest = ai;
                         cur = entry.ai_next;
                     }
-                    unsafe { libc::freeaddrinfo(host_res) };
+                    type FaiFn = unsafe extern "C" fn(*mut libc::addrinfo);
+                    static REAL_FAI: OnceLock<Option<FaiFn>> = OnceLock::new();
+                    let real_fai = *REAL_FAI.get_or_init(|| unsafe {
+                        let p = libc::dlsym(libc::RTLD_NEXT, b"freeaddrinfo\0".as_ptr() as *const libc::c_char);
+                        if p.is_null() { None } else { Some(std::mem::transmute::<*mut libc::c_void, FaiFn>(p)) }
+                    });
+                    unsafe {
+                        let f = real_fai.unwrap_or(libc::freeaddrinfo);
+                        f(host_res);
+                    };
                     if res_g != 0 {
                         let _ = self.memory.write_u64(res_g, first_guest);
                     }

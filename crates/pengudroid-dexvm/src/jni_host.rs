@@ -1003,6 +1003,9 @@ unsafe extern "C" fn jni_get_static_object_field(
         ("Landroid/content/Context;", "AUDIO_SERVICE") => {
             st.heap.new_string("audio".into()) as *mut c_void
         }
+        ("Landroid/provider/Settings$Secure;", "ANDROID_ID") => {
+            st.heap.new_string("android_id".into()) as *mut c_void
+        }
         _ => std::ptr::null_mut(),
     }
 }

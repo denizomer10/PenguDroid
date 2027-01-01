@@ -3407,6 +3407,33 @@ unsafe fn dump_frame_once(surface: EGLSurface, host: &Host) {
     }
 }
 
+/// Queue of X11 input events captured by the live window (`PENGUDROID_X11_WINDOW=1`)
+/// and drained by `pengudroid-arm64-bridge` into `SDLActivity.onNativeTouch` / `onNativeKey*`.
+/// Tuple: `(kind, arg, norm_x, norm_y)`:
+///   kind 1 = touch down, 2 = touch up, 3 = touch move, 4 = key down (X11 keycode), 5 = key up
+fn x11_event_queue() -> &'static Mutex<std::collections::VecDeque<(i32, i32, f32, f32)>> {
+    static Q: OnceLock<Mutex<std::collections::VecDeque<(i32, i32, f32, f32)>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pengudroid_gleshim_poll_x11_event(
+    kind: *mut i32,
+    arg: *mut i32,
+    x: *mut f32,
+    y: *mut f32,
+) -> i32 {
+    let ev = x11_event_queue().lock().ok().and_then(|mut q| q.pop_front());
+    let Some((k, a, nx, ny)) = ev else {
+        return 0;
+    };
+    if !kind.is_null() { *kind = k; }
+    if !arg.is_null() { *arg = a; }
+    if !x.is_null() { *x = nx; }
+    if !y.is_null() { *y = ny; }
+    1
+}
+
 /// Optional zero-dependency X11 window presentation (`PENGUDROID_X11_WINDOW=1`).
 /// Loads `libX11.so.6` dynamically and blits each swapped GLES surface frame
 /// into a real mapped X11 window on `DISPLAY`.
@@ -3482,6 +3509,10 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
             "XCreateSimpleWindow",
             unsafe extern "C" fn(*mut XDisplay, XWindow, i32, i32, u32, u32, u32, std::ffi::c_ulong, std::ffi::c_ulong) -> XWindow
         );
+        let x_select_input = sym!(
+            "XSelectInput",
+            unsafe extern "C" fn(*mut XDisplay, XWindow, std::ffi::c_long) -> i32
+        );
         let x_store_name = sym!("XStoreName", unsafe extern "C" fn(*mut XDisplay, XWindow, *const c_char) -> i32);
         let x_map_window = sym!("XMapWindow", unsafe extern "C" fn(*mut XDisplay, XWindow) -> i32);
         let x_flush = sym!("XFlush", unsafe extern "C" fn(*mut XDisplay) -> i32);
@@ -3508,6 +3539,8 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
         let depth = x_default_depth(dpy, screen);
         let gc = x_default_gc(dpy, screen);
         let win = x_create_simple_window(dpy, root, 64, 64, w as u32, h as u32, 0, 0, 0);
+        // KeyPress | KeyRelease | ButtonPress | ButtonRelease | Button1Motion
+        x_select_input(dpy, win, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8));
         let title = b"PenguDroid\0";
         x_store_name(dpy, win, title.as_ptr() as *const c_char);
         x_map_window(dpy, win);
@@ -3610,8 +3643,31 @@ unsafe fn present_x11_window(surface: EGLSurface, host: &Host) {
         }
     }
     let mut ev = [0u8; 192];
+    let inv_w = 1.0f32 / (st.w.max(1) as f32);
+    let inv_h = 1.0f32 / (st.h.max(1) as f32);
     while (st.x_pending)(st.dpy) > 0 {
         (st.x_next_event)(st.dpy, ev.as_mut_ptr());
+        let ev_type = i32::from_ne_bytes(ev[0..4].try_into().unwrap());
+        let ev_x = i32::from_ne_bytes(ev[64..68].try_into().unwrap());
+        let ev_y = i32::from_ne_bytes(ev[68..72].try_into().unwrap());
+        let ev_code = u32::from_ne_bytes(ev[84..88].try_into().unwrap()) as i32;
+        let nx = (ev_x as f32 * inv_w).clamp(0.0, 1.0);
+        let ny = (ev_y as f32 * inv_h).clamp(0.0, 1.0);
+        let item = match ev_type {
+            4 => Some((1, ev_code, nx, ny)), // ButtonPress -> touch down
+            5 => Some((2, ev_code, nx, ny)), // ButtonRelease -> touch up
+            6 => Some((3, ev_code, nx, ny)), // MotionNotify -> touch move
+            2 => Some((4, ev_code, 0.0, 0.0)), // KeyPress
+            3 => Some((5, ev_code, 0.0, 0.0)), // KeyRelease
+            _ => None,
+        };
+        if let Some(it) = item {
+            if let Ok(mut q) = x11_event_queue().lock() {
+                if q.len() < 128 {
+                    q.push_back(it);
+                }
+            }
+        }
     }
     (st.x_flush)(st.dpy);
 }

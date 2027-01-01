@@ -147,6 +147,7 @@ fn worker_dispatch_import(
             cpu.set_x(0, 0);
         }
         "pthread_mutex_init" | "pthread_mutex_destroy"
+        | "pthread_mutexattr_init" | "pthread_mutexattr_settype" | "pthread_mutexattr_destroy"
         | "pthread_cond_init" | "pthread_cond_destroy" | "pthread_condattr_init"
         | "pthread_condattr_destroy" | "pthread_setname_np" | "prctl"
         | "setpriority" | "sched_setscheduler" | "pthread_detach" => {
@@ -425,6 +426,7 @@ pub fn spawn_worker(cfg: WorkerConfig) -> std::thread::JoinHandle<()> {
     cfg.sync.register_thread(tid, cfg.handle);
     std::thread::Builder::new()
         .name(format!("pd-arm64-{tid}"))
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let WorkerConfig {
                 tid,

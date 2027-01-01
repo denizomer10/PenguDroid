@@ -129,6 +129,19 @@ impl Vm {
             .insert("PENGUDROID_PACKAGE_NAME".into(), Value::Ref(Some(sid)));
     }
 
+    pub fn set_app_version(&mut self, version_name: Option<&str>, version_code: Option<u32>) {
+        let mut st = jni_state().lock().unwrap();
+        if let Some(vn) = version_name {
+            let sid = st.heap.new_string(vn.to_string());
+            self.static_fields
+                .insert("PENGUDROID_VERSION_NAME".into(), Value::Ref(Some(sid)));
+        }
+        if let Some(vc) = version_code {
+            self.static_fields
+                .insert("PENGUDROID_VERSION_CODE".into(), Value::Int(vc as i32));
+        }
+    }
+
     pub fn set_runtime_paths(&mut self, native_lib_dir: &str, apk_path: &str, data_dir: &str) {
         let mut st = jni_state().lock().unwrap();
         let l = st.heap.new_string(native_lib_dir.to_string());
