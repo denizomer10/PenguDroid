@@ -638,7 +638,7 @@ impl Runtime {
             string_chars_map: HashMap::new(),
             futex_table: HashMap::new(),
             shared_sync: std::sync::Arc::new(crate::multicore::SharedSync::new()),
-            shared_alloc: crate::multicore::SharedAlloc::new(0x2_0000_0000, 0x1000_0000),
+            shared_alloc: crate::multicore::SharedAlloc::new(0x2_0000_0000, 0x4000_0000),
         }
     }
 
@@ -1756,12 +1756,15 @@ impl Runtime {
                     let heap_mb = self.heap_next.saturating_sub(HEAP_BASE) as f64 / (1024.0 * 1024.0);
                     let alloc_live_cnt = self.alloc_sizes.len();
                     let alloc_live_mb: f64 = self.alloc_sizes.values().copied().sum::<u64>() as f64 / (1024.0 * 1024.0);
-                    let shared_mb = self.shared_alloc.used_bytes() as f64 / (1024.0 * 1024.0);
+                    let (shared_bump, shared_live, shared_cnt, shared_freed) = self.shared_alloc.stats();
+                    let shared_mb = shared_bump as f64 / (1024.0 * 1024.0);
+                    let shared_live_mb = shared_live as f64 / (1024.0 * 1024.0);
+                    let shared_freed_mb = shared_freed as f64 / (1024.0 * 1024.0);
                     let assets_cnt = self.assets_map.len();
                     let assets_mb: f64 = self.assets_map.values().map(|a| a.data.resident_bytes()).sum::<u64>() as f64 / (1024.0 * 1024.0);
                     let zip_cnt: usize = self.zip_cache.values().map(|v| v.len()).sum();
                     eprintln!(
-                        "[mem-stats] pages={pages} ({pages_mb:.1}MB) heap_bump={heap_mb:.1}MB alloc_live={alloc_live_cnt} ({alloc_live_mb:.1}MB) shared={shared_mb:.1}MB assets={assets_cnt} ({assets_mb:.1}MB) zip_entries={zip_cnt} jit_blocks={}",
+                        "[mem-stats] pages={pages} ({pages_mb:.1}MB) heap_bump={heap_mb:.1}MB alloc_live={alloc_live_cnt} ({alloc_live_mb:.1}MB) shared={shared_mb:.1}MB (live={shared_cnt}/{shared_live_mb:.1}MB freed={shared_freed_mb:.1}MB) assets={assets_cnt} ({assets_mb:.1}MB) zip_entries={zip_cnt} jit_blocks={}",
                         jit_cache.compiled_blocks
                     );
                 }

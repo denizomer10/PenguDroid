@@ -801,6 +801,13 @@ impl SharedAlloc {
         self.state.lock().unwrap().cursor.saturating_sub(self.base)
     }
 
+    pub fn stats(&self) -> (u64, u64, usize, u64) {
+        let st = self.state.lock().unwrap();
+        let bump = st.cursor.saturating_sub(self.base);
+        let live: u64 = st.sizes.values().copied().sum();
+        (bump, live, st.sizes.len(), st.freed_bytes)
+    }
+
     pub fn size_of(&self, ptr: u64) -> Option<u64> {
         self.state.lock().unwrap().sizes.get(&ptr).copied()
     }
