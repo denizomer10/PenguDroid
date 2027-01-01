@@ -1910,10 +1910,32 @@ impl Runtime {
                             FastImport::Memcmp => {
                                 let (a, b, len) = (cpu.x(0), cpu.x(1), cpu.x(2));
                                 let mut r = 0i32;
-                                for i in 0..len {
-                                    let ba = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
-                                    let bb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
-                                    if ba != bb { r = ba as i32 - bb as i32; break; }
+                                let mut off = 0u64;
+                                let mut ba = [0u8; 256];
+                                let mut bb = [0u8; 256];
+                                while off < len {
+                                    let n = (len - off).min(256) as usize;
+                                    if self.memory.read_bytes(a.wrapping_add(off), &mut ba[..n]).is_ok()
+                                        && self.memory.read_bytes(b.wrapping_add(off), &mut bb[..n]).is_ok()
+                                    {
+                                        if ba[..n] != bb[..n] {
+                                            for i in 0..n {
+                                                if ba[i] != bb[i] {
+                                                    r = ba[i] as i32 - bb[i] as i32;
+                                                    break;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        off += n as u64;
+                                    } else {
+                                        for i in off..len {
+                                            let xa = self.memory.read_u8(a.wrapping_add(i)).unwrap_or(0);
+                                            let xb = self.memory.read_u8(b.wrapping_add(i)).unwrap_or(0);
+                                            if xa != xb { r = xa as i32 - xb as i32; break; }
+                                        }
+                                        break;
+                                    }
                                 }
                                 cpu.set_x(0, r as i64 as u64);
                             }
@@ -1931,13 +1953,18 @@ impl Runtime {
                             }
                             FastImport::Memset => {
                                 let (dst, val, mut len) = (cpu.x(0), cpu.x(1) as u8, cpu.x(2) as usize);
-                                let chunk = [val; 4096];
-                                let mut off = 0u64;
-                                while len > 0 {
-                                    let n = len.min(chunk.len());
-                                    let _ = self.memory.write_bytes(dst.wrapping_add(off), &chunk[..n]);
-                                    off += n as u64;
-                                    len -= n;
+                                if len <= 128 {
+                                    let chunk = [val; 128];
+                                    let _ = self.memory.write_bytes(dst, &chunk[..len]);
+                                } else {
+                                    let chunk = [val; 4096];
+                                    let mut off = 0u64;
+                                    while len > 0 {
+                                        let n = len.min(chunk.len());
+                                        let _ = self.memory.write_bytes(dst.wrapping_add(off), &chunk[..n]);
+                                        off += n as u64;
+                                        len -= n;
+                                    }
                                 }
                                 cpu.set_x(0, dst);
                             }
@@ -1967,8 +1994,10 @@ impl Runtime {
                                 cpu.set_x(0, 0);
                             }
                             FastImport::Other => {
-                                let name = self.import_names[idx].clone();
-                                self.call_import(&name, &mut cpu)?;
+                                let name = std::mem::take(&mut self.import_names[idx]);
+                                let res = self.call_import(&name, &mut cpu);
+                                self.import_names[idx] = name;
+                                res?;
                             }
                         }
                         cpu.pc = cpu.x(30);
