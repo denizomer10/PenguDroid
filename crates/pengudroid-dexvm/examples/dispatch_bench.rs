@@ -6,9 +6,9 @@ fn fixture(d: usize) -> DexFile {
     let name = format!("LBench{d};");
     let methods: Vec<_> = (0..1024)
         .map(|i| MethodId {
-            class_name: name.clone(),
+            class_name: name.clone().into(),
             proto_idx: 0,
-            name: format!("method{i}"),
+            name: format!("method{i}").into(),
             descriptor: "()I".into(),
         })
         .collect();

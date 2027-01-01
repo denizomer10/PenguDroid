@@ -139,7 +139,7 @@ impl Vm {
                 .chain(&definition.instance_fields)
                 .map(|encoded| {
                     let f = &self.dexes[di].fields[encoded.field_idx];
-                    (f.name.clone(), f.type_name.clone(), encoded.access_flags)
+                    (f.name.to_string(), f.type_name.to_string(), encoded.access_flags)
                 })
                 .collect();
         }
@@ -240,7 +240,7 @@ impl Vm {
                     .iter()
                     .find(|m| {
                         let id = &self.dexes[di].methods[m.method_idx];
-                        id.name == "<init>" && id.descriptor == descriptor
+                        &*id.name == "<init>" && &*id.descriptor == descriptor
                     })
                     .map(|m| m.access_flags)
             });
@@ -709,8 +709,8 @@ impl Vm {
                         .chain(&definition.virtual_methods)
                     {
                         let id = &self.dexes[di].methods[encoded.method_idx];
-                        if (id.name == "<init>") != constructors
-                            || id.name == "<clinit>"
+                        if (&*id.name == "<init>") != constructors
+                            || &*id.name == "<clinit>"
                             || (!name.starts_with("getDeclared") && encoded.access_flags & 1 == 0)
                         {
                             continue;
@@ -821,7 +821,7 @@ impl Vm {
                             .static_fields
                             .iter()
                             .chain(cls.instance_fields.iter())
-                            .find(|ef| self.dexes[di].fields[ef.field_idx].name == field_name)
+                            .find(|ef| &*self.dexes[di].fields[ef.field_idx].name == field_name)
                             .map(|ef| ef.field_idx)?;
                         cls.field_annotations
                             .get(&field_idx)?
@@ -1451,7 +1451,7 @@ impl Vm {
                                 .chain(&definition.virtual_methods)
                             {
                                 let method = &self.dexes[di].methods[encoded.method_idx];
-                                if method.name == method_name
+                                if &*method.name == method_name
                                     && method.descriptor.starts_with(&prefix)
                                 {
                                     found = Some((

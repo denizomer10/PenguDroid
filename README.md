@@ -19,15 +19,15 @@ No Android system image, ART runtime, framework JARs, or Berberis translator are
   - Confirmed hardware GPU: `Mesa Intel(R) UHD Graphics 630 (CFL GT2)` (`OpenGL ES 3.2 Mesa 25.0.7`).
   - Built-in X11 live window (`PENGUDROID_X11_WINDOW=1`) + packed `u32` RGBA→BGRX flip (`0.9–3.2 ms`), total present overhead `4.1–8.4 ms/frame` (**118+ FPS** capable).
 - **Beach Buggy Racing 2 (`2026.12.11`, arm64-v8a XAPK):**
-  - Renders full 3D **Main Menu** live at `1280×720` (**20.0–21.0 FPS** loading, **8.1–8.4 FPS** 3D menu, `0` unimplemented methods/JNI slots).
+  - Renders full 3D **Main Menu** live at `1280×720` (**20.0–21.0 FPS** loading, **8.8 FPS** 3D menu, `0` unimplemented methods/JNI slots).
   - **Memory optimizations applied:**
-    - `VmRSS` at `t=30s` reduced from **`1,375.6 MB → 843.3 MB` (`-532.3 MB` / `-38.7%`)**; `t=2s` **`760.4 MB → 456.6 MB` (`-40.0%`)**.
+    - `VmRSS` at `t=30s` reduced from **`1,375.6 MB → 780.6 MB` (`-595.0 MB` / `-43.3%`)**; `t=2s` **`760.4 MB → 389.0 MB` (`-48.8%`)**.
     - Zero-RAM `AssetBacking::FileSlice` streaming for uncompressed (`method=0`) APK assets (`assets_map`: `215.5 MB → 0.0 MB`).
     - Safe size-class `free()` recycling on both `tid=1` and workers with exact byte-range `GuestMemory::zero_range` (`heap_bump`: `314.6 MB → 104.1 MB`, **98.2% efficiency**).
-    - Lazy `CodeItem` parsing + removed per-class nested `HashMap` method tables from `IndexedClass` in `pengudroid-dexvm` (`[heap]`: **`362.6 MB → 255.8 MB`, `-106.8 MB`**).
+    - `pengudroid-dexvm` memory overhaul: lazy `CodeItem` parsing, dropped per-class nested `HashMap` tables from `IndexedClass`, and switched `FieldId`/`MethodId` (plus deduplicated proto descriptors) to `Arc<str>` (`[heap]`: **`362.6 MB → 193.9 MB`, `-168.7 MB` / `-46.5%`**).
     - `SharedAlloc` expanded to `1 GiB` virtual window (`0` extra physical RAM until touched).
   - *Known open issues:*
-    - Remaining `~843 MB` RSS breakdown: `256 MB` `[heap]` (`dexvm` `String` tables across 5 DEX files), `~245 MB` `GuestMemory::pages` (`104 MB` `tid=1` + `~113 MB` FMOD audio banks on `tid=5`), glibc multi-arena overhead, `42 MB` JIT `rwxp`, `62 MB` shared `.so`.
+    - Remaining `~781 MB` RSS breakdown: `194 MB` `[heap]` (`dexvm`), `~269 MB` `GuestMemory::pages` (`104 MB` `tid=1` + `~137 MB` FMOD audio banks on `tid=5`), glibc multi-arena overhead, `42 MB` JIT `rwxp`, `62 MB` shared `.so`.
     - Fallback popup strings visible on the 3D menu (`[[MB_HEADING]]` / `[[MB_BODY]]` / `[[MB_BUTTON_A]]` template keys from `libmain.so`).
 
 ## Build & Run
@@ -61,8 +61,8 @@ Useful environment variables:
 
 ## Next-Stage Roadmap
 
-1. **Shrink the remaining `256 MB` `dexvm` `[heap]`:**
-   - Replace cloned `String` fields in `DexFile` (`MethodId`/`FieldId`) with interned indices/slices referencing `DexFile::strings` or `DexFile::raw`.
+1. **Shrink the remaining `194 MB` `dexvm` `[heap]` (optional):**
+   - Share `Arc<str>` across `DexFile::strings`, `DexFile::types`, `ProtoId`, and `ClassDef`, or drop `DexFile::strings` after resolving lookups.
 2. **Resolve `[[MB_HEADING]]` / `[[MB_BODY]]` / `[[MB_BUTTON_A]]` dialog:**
    - Trace the lobby/eligibility/network popup flow in `libmain.so` / `Assets.apf` (`FPUV` zlib archive) so BBR2 proceeds cleanly into gameplay.
 3. **3D menu & gameplay FPS uplift (`8.4 FPS → 30–60 FPS`):**

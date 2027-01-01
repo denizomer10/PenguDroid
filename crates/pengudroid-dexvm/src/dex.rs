@@ -28,17 +28,17 @@ pub struct ProtoId {
 
 #[derive(Debug, Clone)]
 pub struct FieldId {
-    pub class_name: String,
-    pub type_name: String,
-    pub name: String,
+    pub class_name: Arc<str>,
+    pub type_name: Arc<str>,
+    pub name: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
 pub struct MethodId {
-    pub class_name: String,
+    pub class_name: Arc<str>,
     pub proto_idx: usize,
-    pub name: String,
-    pub descriptor: String,
+    pub name: Arc<str>,
+    pub descriptor: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +302,7 @@ impl DexFile {
         let class_defs_off = read_u32_at(data, 0x64)? as usize;
 
         let mut strings = Vec::with_capacity(string_ids_size);
+        let mut strings_arc: Vec<Arc<str>> = Vec::with_capacity(string_ids_size);
         for i in 0..string_ids_size {
             let str_off = read_u32_at(data, string_ids_off + i * 4)? as usize;
             let mut c = Cursor::new(data, str_off);
@@ -312,25 +313,39 @@ impl DexFile {
                 .position(|&b| b == 0)
                 .map(|p| start + p)
                 .unwrap_or(data.len());
-            strings.push(decode_mutf8(&data[start..end]));
+            let s = decode_mutf8(&data[start..end]);
+            strings_arc.push(Arc::from(s.as_str()));
+            strings.push(s);
         }
 
         let mut types = Vec::with_capacity(type_ids_size);
+        let mut types_arc: Vec<Arc<str>> = Vec::with_capacity(type_ids_size);
         for i in 0..type_ids_size {
             let desc_idx = read_u32_at(data, type_ids_off + i * 4)? as usize;
+            types_arc.push(Arc::clone(strings_arc.get(desc_idx).ok_or("bad type descriptor")?));
             types.push(strings.get(desc_idx).ok_or("bad type descriptor")?.clone());
         }
 
         let mut protos = Vec::with_capacity(proto_ids_size);
+        let mut proto_descs: Vec<Arc<str>> = Vec::with_capacity(proto_ids_size);
         for i in 0..proto_ids_size {
             let off = proto_ids_off + i * 12;
             let shorty_idx = read_u32_at(data, off)? as usize;
             let ret_idx = read_u32_at(data, off + 4)? as usize;
             let params_off = read_u32_at(data, off + 8)?;
+            let params = read_type_list(data, params_off, &types)?;
+            let return_type = types.get(ret_idx).ok_or("bad proto ret")?.clone();
+            let mut desc = String::from("(");
+            for p in &params {
+                desc.push_str(p);
+            }
+            desc.push(')');
+            desc.push_str(&return_type);
+            proto_descs.push(Arc::from(desc.as_str()));
             protos.push(ProtoId {
                 shorty: strings.get(shorty_idx).ok_or("bad proto shorty")?.clone(),
-                return_type: types.get(ret_idx).ok_or("bad proto ret")?.clone(),
-                params: read_type_list(data, params_off, &types)?,
+                return_type,
+                params,
             });
         }
 
@@ -341,9 +356,9 @@ impl DexFile {
             let type_idx = read_u16_at(data, off + 2)? as usize;
             let name_idx = read_u32_at(data, off + 4)? as usize;
             fields.push(FieldId {
-                class_name: types.get(class_idx).ok_or("bad field class")?.clone(),
-                type_name: types.get(type_idx).ok_or("bad field type")?.clone(),
-                name: strings.get(name_idx).ok_or("bad field name")?.clone(),
+                class_name: Arc::clone(types_arc.get(class_idx).ok_or("bad field class")?),
+                type_name: Arc::clone(types_arc.get(type_idx).ok_or("bad field type")?),
+                name: Arc::clone(strings_arc.get(name_idx).ok_or("bad field name")?),
             });
         }
 
@@ -353,17 +368,11 @@ impl DexFile {
             let class_idx = read_u16_at(data, off)? as usize;
             let proto_idx = read_u16_at(data, off + 2)? as usize;
             let name_idx = read_u32_at(data, off + 4)? as usize;
-            let proto = protos.get(proto_idx).ok_or("bad method proto")?;
-            let mut desc = String::from("(");
-            for p in &proto.params {
-                desc.push_str(p);
-            }
-            desc.push(')');
-            desc.push_str(&proto.return_type);
+            let desc = Arc::clone(proto_descs.get(proto_idx).ok_or("bad method proto")?);
             methods.push(MethodId {
-                class_name: types.get(class_idx).ok_or("bad method class")?.clone(),
+                class_name: Arc::clone(types_arc.get(class_idx).ok_or("bad method class")?),
                 proto_idx,
-                name: strings.get(name_idx).ok_or("bad method name")?.clone(),
+                name: Arc::clone(strings_arc.get(name_idx).ok_or("bad method name")?),
                 descriptor: desc,
             });
         }

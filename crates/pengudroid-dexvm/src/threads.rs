@@ -399,8 +399,8 @@ impl Vm {
                         let method = &dex.methods[encoded.method_idx];
                         let key = (
                             class.name.clone(),
-                            method.name.clone(),
-                            method.descriptor.clone(),
+                            method.name.to_string(),
+                            method.descriptor.to_string(),
                         );
                         if registered.contains_key(&key) {
                             continue;

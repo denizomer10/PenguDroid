@@ -202,7 +202,7 @@ impl Vm {
                 for methods in [first_methods, second_methods] {
                     for method in methods {
                         if let Some(id) = dex.methods.get(method.method_idx) {
-                            if id.name == name && id.descriptor == descriptor {
+                            if &*id.name == name && &*id.descriptor == descriptor {
                                 return Some((di, cname, method.clone()));
                             }
                         }
@@ -1470,7 +1470,7 @@ impl Vm {
                             let st = jni_state().lock().unwrap();
                             match st.heap.get(obj_id) {
                                 Some(HeapObject::Instance { fields, .. }) => {
-                                    fields.get(&fname).cloned().unwrap_or(Value::Int(0))
+                                    fields.get(&*fname).cloned().unwrap_or(Value::Int(0))
                                 }
                                 _ => Value::Int(0),
                             }
@@ -1485,7 +1485,7 @@ impl Vm {
                         let a = aa & 0x0f;
                         let b = (aa >> 4) & 0x0f;
                         let fidx = insns[pc + 1] as usize;
-                        let fname = self.dexes[dex_idx].fields[fidx].name.clone();
+                        let fname = self.dexes[dex_idx].fields[fidx].name.to_string();
                         if let Some(obj_id) = regs[b].as_ref() {
                             let mut st = jni_state().lock().unwrap();
                             if let Some(HeapObject::Instance { fields, .. }) = st.heap.get_mut(obj_id) {
@@ -1505,7 +1505,7 @@ impl Vm {
                             .unwrap_or_else(|| {
                                 if f.type_name.starts_with('L') || f.type_name.starts_with('[') {
                                     Value::Ref(None)
-                                } else if f.type_name == "J" {
+                                } else if &*f.type_name == "J" {
                                     Value::Long(0)
                                 } else {
                                     Value::Int(0)
@@ -1554,9 +1554,9 @@ impl Vm {
                                         .heap
                                         .class_name(id).map(str::to_owned)
                                 })
-                                .unwrap_or_else(|| m.class_name.clone())
+                                .unwrap_or_else(|| m.class_name.to_string())
                         } else {
-                            m.class_name.clone()
+                            m.class_name.to_string()
                         };
                         let compact = compact_wide_args(&arg_regs, &self.dexes[dex_idx].protos[m.proto_idx].params, op != 0x71);
                         last_result = self
@@ -1585,9 +1585,9 @@ impl Vm {
                                         .heap
                                         .class_name(id).map(str::to_owned)
                                 })
-                                .unwrap_or_else(|| m.class_name.clone())
+                                .unwrap_or_else(|| m.class_name.to_string())
                         } else {
-                            m.class_name.clone()
+                            m.class_name.to_string()
                         };
                         let compact = compact_wide_args(&arg_regs, &self.dexes[dex_idx].protos[m.proto_idx].params, op != 0x77);
                         last_result = self
