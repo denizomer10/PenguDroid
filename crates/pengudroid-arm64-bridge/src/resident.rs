@@ -19,10 +19,10 @@ const STACK_SIZE: u64 = 8 << 20;
 const HEAP_BASE: u64 = 0x1000_0000_0000;
 const MODULE_BIAS_BASE: u64 = 0x1_0000_0000;
 const MODULE_STRIDE: u64 = 0x2000_0000;
-const MAX_STEPS: usize = 50_000_000;
 
 #[derive(Clone, Debug)]
 struct TrampolineTarget {
+    #[allow(dead_code)]
     module: usize,
     pc: u64,
     shorty: String,
@@ -575,6 +575,12 @@ fn gl_uniform_elem_bytes(name: &str) -> Option<usize> {
         Some(digit * 4)
     } else {
         None
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shared_sync.request_shutdown();
     }
 }
 
@@ -2182,7 +2188,7 @@ impl Runtime {
             183..=190 => { // Get<Primitive>ArrayRegion: copy host scratch to guest buf
                 let elem = [1usize, 1, 2, 2, 4, 8, 4, 8][(index - 183) as usize];
                 let len = a[2] as usize;
-                let mut scratch = vec![0u8; len * elem];
+                let scratch = vec![0u8; len * elem];
                 let (r, _) = self.host_invoke(self.host_jni(index)?, &[env, a[0], a[1], a[2], scratch.as_ptr() as u64], &[]);
                 if a[3] != 0 && !scratch.is_empty() {
                     let _ = self.memory.write_bytes(a[3], &scratch);
@@ -2347,9 +2353,6 @@ impl Runtime {
                 } else {
                     ret = r;
                 }
-            }
-            56 | 59 | 62 | 86 | 89 | 92 | 136 | 139 | 142 => {
-                ret = 0;
             }
             _ => {
                 self.warn_once(format!("unimplemented JNIEnv slot {index}"));
@@ -2747,7 +2750,7 @@ impl Runtime {
                         let ptr = va.next_gpr(&self.memory);
                         let (len_bytes, store_val) = match long {
                             0 => (4u32, if conv == b'u' || conv == b'x' || conv == b'X' || conv == b'o' || conv == b'p' {
-                                    (signed_val as u32 as u64)
+                                    signed_val as u32 as u64
                                 } else {
                                     (signed_val as i32 as u32) as u64
                                 }),
@@ -3095,6 +3098,7 @@ impl Runtime {
         cpu.set_syscall_return(ret);
     }
 
+    #[allow(dead_code)]
     fn mem_read_u64(&self, addr: u64) -> u64 {
         self.memory.read_u64(addr).unwrap_or(0)
     }
@@ -3103,7 +3107,7 @@ impl Runtime {
 
     fn apk_candidates(&self) -> Vec<std::path::PathBuf> {
         let mut out: Vec<std::path::PathBuf> = Vec::new();
-        let mut push = |p: std::path::PathBuf, out: &mut Vec<std::path::PathBuf>| {
+        let push = |p: std::path::PathBuf, out: &mut Vec<std::path::PathBuf>| {
             if p.is_file() && !out.contains(&p) { out.push(p); }
         };
         if let Ok(apk) = std::env::var("PENGUDROID_APK") {
@@ -3360,7 +3364,7 @@ impl Runtime {
         }
     }
 
-    fn blocked_wakeable(&self, tid: u64, blocked: &BlockedState) -> bool {
+    fn blocked_wakeable(&self, _tid: u64, blocked: &BlockedState) -> bool {
         match blocked {
             BlockedState::Runnable => true,
             BlockedState::Join(target, _) => {
@@ -4896,7 +4900,6 @@ impl Runtime {
             }
             "__cxa_free_exception" | "__cxa_begin_catch" => cpu.set_x(0, arg(0, cpu)),
             "__cxa_pure_virtual" => return Err("__cxa_pure_virtual".into()),
-            "__cxa_guard_acquire" => cpu.set_x(0, 0),
             "getentropy" => {
                 let len = arg(1, cpu) as usize;
                 let bytes = vec![0x5au8; len];

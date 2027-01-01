@@ -12,16 +12,23 @@ No Android system image, ART runtime, framework JARs, or Berberis translator are
   - **JNI slots (`JNINativeInterface`):** **229 / 229 (100.0%)** (`137` Rust + `92` C ABI).
 - **ARM64 JIT + 6-core multicore (`pengudroid-arm64`, `pengudroid-arm64-bridge`):**
   - Custom x86_64 JIT **enabled by default** (`PENGUDROID_ARM64_JIT=0` disables), 256K L1 cache, `MAX_BLOCK_INSNS=96`.
-  - **99.3% main-thread JIT hit rate**, **16.28B insns/45s (362M insns/s)** on 6 real OS cores (`tid=1` main + 5 FMOD/FMODStudio workers).
+  - **99.90% main-thread JIT hit rate** (`8.2M` misses / `7.87B` JIT insns — down **82.8%** from `47.5M` after adding NEON `ADD.2D`/`CMHS.2D`/`UMOV.B`, `MRS TPIDR_EL0`, `BLR`, `UDIV`, `HINT`/`PAC`, `LDRSW`).
+  - **6 real OS cores** (`tid=1` main + 5 FMOD/FMODStudio workers) with clean `SharedSync::request_shutdown()` on `Runtime::drop`.
   - O(1) `FastImport` dispatch table (90.4% of libc/runtime calls).
 - **Graphics presentation (`pengudroid-gleshim`):**
-  - Built-in X11 live window (`PENGUDROID_X11_WINDOW=1`) + packed `u32` RGBA→BGRX flip (`0.81–0.97 ms`), total present overhead `3.73–6.67 ms/frame` (**150+ FPS** capable).
+  - Confirmed hardware GPU: `Mesa Intel(R) UHD Graphics 630 (CFL GT2)` (`OpenGL ES 3.2 Mesa 25.0.7`).
+  - Built-in X11 live window (`PENGUDROID_X11_WINDOW=1`) + packed `u32` RGBA→BGRX flip (`0.9–3.2 ms`), total present overhead `4.1–8.4 ms/frame` (**118+ FPS** capable).
 - **Beach Buggy Racing 2 (`2026.12.11`, arm64-v8a XAPK):**
-  - Renders full 3D **Main Menu** live at `1280×720` (**20.2–21.6 FPS** loading, **~12 FPS** 3D menu, `4,920+` continuous frames in live X11 sessions, `0` unimplemented methods/JNI slots).
+  - Renders full 3D **Main Menu** live at `1280×720` (**20.0–21.0 FPS** loading, **8.1–8.4 FPS** 3D menu, `0` unimplemented methods/JNI slots).
+  - **Memory optimizations applied:**
+    - `VmRSS` at `t=30s` reduced from **`1,375.6 MB → 946.3 MB` (`-429.3 MB` / `-31.2%`)**.
+    - Zero-RAM `AssetBacking::FileSlice` streaming for uncompressed (`method=0`) APK assets (`assets_map`: `215.5 MB → 0.0 MB`).
+    - Safe size-class `free()` recycling on both `tid=1` and workers with exact byte-range `GuestMemory::zero_range` (`heap_bump`: `314.6 MB → 104.1 MB`, **98.2% efficiency**).
+    - Lazy `CodeItem` parsing + caching in `pengudroid-dexvm` (`[heap]`: `362.6 MB → 353.0 MB`).
+    - `SharedAlloc` expanded to `1 GiB` virtual window (`0` extra physical RAM until touched).
   - *Known open issues:*
-    - High memory usage (**`VmRSS` `95 MB → 931 MB` between `t=10s–20s`, peaking at `1.40–1.48 GB`**). `/proc/$PID/smaps` shows `alloc_guest` is only `72 MB` (`live=41 MB`) and JIT `rwxp` is only `28 MB`; the bulk is host `rw-p` (`400 MB` `[heap]` + `~350 MB` anon `mmap`, with `libLLVM.so.19.1` at `35 MB`).
-    - Fallback popup strings visible on the 3D menu (`[[MB_HEADING]]` / `[[MB_BODY]]` / `[[MB_BUTTON_A]]`).
-    - `PENGUDROID_PREFIX` is currently overridden by the default `$HOME/.local/share/pengudroid/prefixes/...` path in `pengudroid-cli`.
+    - Remaining `~946 MB` RSS breakdown: `353 MB` `[heap]` (`dexvm` eager `String` tables across 5 DEX files), `~242 MB` `GuestMemory::pages` (`104 MB` `tid=1` + `~110 MB` FMOD audio banks on `tid=5`), glibc multi-arena overhead, `42 MB` JIT `rwxp`, `62 MB` shared `.so`.
+    - Fallback popup strings visible on the 3D menu (`[[MB_HEADING]]` / `[[MB_BODY]]` / `[[MB_BUTTON_A]]` template keys from `libmain.so`).
 
 ## Build & Run
 
@@ -54,18 +61,14 @@ Useful environment variables:
 
 ## Next-Stage Roadmap
 
-1. **Pinpoint & cut the `+821 MB` host `rw-p` memory spike (`t=10s → 20s`):**
-   - Measure `GuestMemory::pages` count + byte total, `AAsset` / `assets_map` live bytes, and `pengudroid-gleshim` / `Mesa` (`EGL_PLATFORM_SURFACELESS_MESA` — check hardware DRI `renderD128` vs `llvmpipe` LLVM shader/texture memory).
-   - Inspect why `free()` recycling caused a `frame=2` stall (WIP saved locally in `.work/freelist-wip.patch`), then re-introduce safe guest reclamation for both small (`<= 64 KiB`) and large (`> 64 KiB`) allocations with `SharedAlloc::size_of` and exact byte-range zeroing in worker `calloc`.
-2. **Respect `PENGUDROID_PREFIX` in `pengudroid-cli`:**
-   - Ensure all runtime prefixes/bundles stay on the user-specified external disk path instead of writing under `$HOME/.local/share/pengudroid/prefixes/`.
-3. **Resolve `[[MB_HEADING]]` / `[[MB_BODY]]` / `[[MB_BUTTON_A]]` dialog:**
-   - Trace the localization/asset or network/billing dialog flow so BBR2 proceeds cleanly into gameplay.
-4. **Menu & gameplay FPS uplift (12 FPS → 30–60 FPS):**
-   - Profile the `frame=153 → 240` transition drop (`20.2 → 8.8 FPS`), reduce remaining JIT misses (`PENGUDROID_ARM64_MISS_HIST=1`), and verify hardware GPU selection over CPU `llvmpipe`.
-5. **Cleanup & stability:**
-   - Clean up compiler warnings in `pengudroid-arm64-bridge` and `pengudroid-cli`.
-   - Ensure clean shutdown of background OS worker threads on exit.
+1. **Shrink the remaining `353 MB` `dexvm` `[heap]`:**
+   - Replace cloned `String` fields in `DexFile` (`MethodId`/`FieldId`) and `IndexedClass` with interned indices/slices referencing `DexFile::strings` or `DexFile::raw`.
+2. **Resolve `[[MB_HEADING]]` / `[[MB_BODY]]` / `[[MB_BUTTON_A]]` dialog:**
+   - Trace the lobby/eligibility/network popup flow in `libmain.so` / `Assets.apf` (`FPUV` zlib archive) so BBR2 proceeds cleanly into gameplay.
+3. **3D menu & gameplay FPS uplift (`8.4 FPS → 30–60 FPS`):**
+   - `gleshim` present is already `4.1–8.4 ms/frame` on Intel UHD 630 and JIT hit rate is `99.90%`; profile guest 3D scene CPU/draw-call overhead between `frame=150 → 240`.
+4. **Remaining cleanup:**
+   - Clean up legacy dead-code warnings in `pengudroid-cli`.
 
 ## Documentation
 

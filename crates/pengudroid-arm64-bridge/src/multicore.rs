@@ -460,7 +460,7 @@ pub fn spawn_worker(cfg: WorkerConfig) -> std::thread::JoinHandle<()> {
             let mut next_report: u64 = 200_000_000;
             loop {
                 let pc = cpu.pc;
-                if pc == sentinel {
+                if pc == sentinel || sync.is_shutdown() {
                     break;
                 }
                 if pc >= stub_base && pc < stub_end && (pc - stub_base) % 16 == 0 {
@@ -532,6 +532,7 @@ pub struct SharedSync {
     futex_cv: Condvar,
     threads: Mutex<HashMap<u64, ThreadStatus>>,
     thread_cv: Condvar,
+    shutdown: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -559,7 +560,20 @@ impl SharedSync {
             futex_cv: Condvar::new(),
             threads: Mutex::new(HashMap::new()),
             thread_cv: Condvar::new(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        self.mutex_cv.notify_all();
+        self.cond_cv.notify_all();
+        self.futex_cv.notify_all();
+        self.thread_cv.notify_all();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Acquire a guest mutex (recursive-safe for the same `tid`).

@@ -2293,7 +2293,7 @@ unsafe fn window_size(window: *mut c_void) -> (u32, u32) {
         return (0, 0);
     }
     type GetDim = unsafe extern "C" fn(*mut c_void) -> i32;
-    let mut resolve = |name: &[u8]| -> Option<GetDim> {
+    let resolve = |name: &[u8]| -> Option<GetDim> {
         let sym = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char);
         if sym.is_null() {
             None
@@ -2682,7 +2682,6 @@ pub unsafe extern "C" fn egl_get_init_count(_dpy: *mut c_void) -> u32 {
 /// trampoline's `glGetString` for extension strings.
 #[export_name = "_ZN7android34egl_get_string_for_current_contextEj"]
 #[allow(non_snake_case)]
-#[no_mangle]
 pub unsafe extern "C" fn egl_get_string_for_current_context(_name: u32) -> *const c_char {
     std::ptr::null()
 }

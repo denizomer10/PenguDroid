@@ -3589,10 +3589,10 @@ fn exec_vector_fp_two_reg_misc(
         } else {
             let x = f32::from_bits(get_lane(a, lane, 32) as u32);
             match op {
-                Op::Fabs => (x.abs().to_bits() as u64),
-                Op::Fneg => ((-x).to_bits() as u64),
-                Op::Fsqrt => (x.sqrt().to_bits() as u64),
-                Op::Frint(m) => (round_f32(x, m).to_bits() as u64),
+                Op::Fabs => x.abs().to_bits() as u64,
+                Op::Fneg => (-x).to_bits() as u64,
+                Op::Fsqrt => x.sqrt().to_bits() as u64,
+                Op::Frint(m) => round_f32(x, m).to_bits() as u64,
                 Op::FcvtInt { signed, mode } => {
                     let r = round_f32(x, mode);
                     if signed {
