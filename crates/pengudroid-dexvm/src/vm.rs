@@ -479,7 +479,21 @@ impl Vm {
                 })
                 .unwrap_or_default();
             let desc = format!("L{};", name.replace('.', "/"));
-            if self.find_class(&desc).is_some() {
+            let is_builtin = builtin_superclass(&desc).is_some()
+                || matches!(
+                    desc.as_str(),
+                    "Ljava/lang/Object;"
+                        | "Landroid/content/Context;"
+                        | "Landroid/view/WindowManager;"
+                        | "Landroid/view/Display;"
+                        | "Landroid/content/res/Resources;"
+                        | "Landroid/content/res/AssetManager;"
+                        | "Landroid/content/pm/PackageManager;"
+                        | "Landroid/content/pm/PackageInfo;"
+                        | "Landroid/provider/Settings$Secure;"
+                        | "Landroid/util/DisplayMetrics;"
+                );
+            if self.find_class(&desc).is_some() || is_builtin {
                 let mut st = jni_state().lock().unwrap();
                 let cid = st.heap.class_object(&desc);
                 return Ok(Value::Ref(Some(cid)));

@@ -1994,10 +1994,8 @@ impl Runtime {
                                 cpu.set_x(0, 0);
                             }
                             FastImport::Other => {
-                                let name = std::mem::take(&mut self.import_names[idx]);
-                                let res = self.call_import(&name, &mut cpu);
-                                self.import_names[idx] = name;
-                                res?;
+                                let name = self.import_names[idx].clone();
+                                self.call_import(&name, &mut cpu)?;
                             }
                         }
                         cpu.pc = cpu.x(30);
