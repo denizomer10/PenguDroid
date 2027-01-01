@@ -21,6 +21,7 @@ const REGS_OFF: i32 = std::mem::offset_of!(Cpu, regs) as i32;
 const SP_OFF: i32 = std::mem::offset_of!(Cpu, sp) as i32;
 const NZCV_OFF: i32 = std::mem::offset_of!(Cpu, nzcv) as i32;
 const V_OFF: i32 = std::mem::offset_of!(Cpu, v) as i32;
+const TPIDR_OFF: i32 = std::mem::offset_of!(Cpu, tpidr_el0) as i32;
 const TLB_PTR_OFF: i32 = std::mem::offset_of!(GuestMemory, tlb) as i32;
 const JIT_ITERS_OFF: i32 = std::mem::offset_of!(Cpu, jit_iters) as i32;
 const SELF_LOOP_MAX_ITERS: u32 = 256;
@@ -552,6 +553,76 @@ impl Emitter {
             let rn = (instr >> 5) & 31;
             self.load_rax(rn, true, false);
             return Ok(Some(u64::MAX));
+        }
+        // BLR Xn (branch with link to register; load target before writing X30 in case rn == 30)
+        if (instr & 0xFFFF_FC1F) == 0xD63F_0000 {
+            let rn = (instr >> 5) & 31;
+            self.load_rax(rn, true, false);
+            self.mov_rcx_imm64(pc.wrapping_add(4));
+            self.bytes(&[0x49, 0x89, 0x8F]); // mov [r15 + REGS_OFF + 30*8], rcx
+            self.i32(REGS_OFF + 30 * 8);
+            return Ok(Some(u64::MAX));
+        }
+        // MRS Xt, TPIDR_EL0 (0xD53B_D040)
+        if (instr & 0xFFFF_FFE0) == 0xD53B_D040 {
+            let rt = instr & 31;
+            // mov rax, [r15 + TPIDR_OFF]
+            self.bytes(&[0x49, 0x8B, 0x87]);
+            self.i32(TPIDR_OFF);
+            self.store_rax(rt, true, false);
+            return Ok(None);
+        }
+        // HINT / NOP / PACIASP / AUTIASP / BTI (0xD503_201F) — no-op without pointer auth
+        if (instr & 0xFFFF_F01F) == 0xD503_201F {
+            return Ok(None);
+        }
+        // LDRSW Xt, [Xn|SP, #uimm12] (unsigned scaled 32-bit sign-extending load)
+        if (instr & 0xFFC0_0000) == 0xB980_0000 {
+            let uimm12 = ((instr >> 10) & 0xFFF) as u64 * 4;
+            let rn = (instr >> 5) & 31;
+            let rt = instr & 31;
+            self.load_rax(rn, true, true);
+            if uimm12 != 0 {
+                self.mov_rcx_imm64(uimm12);
+                self.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+            }
+            self.emit_call_mem_read(4);
+            self.bytes(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+            self.store_rax(rt, true, false);
+            return Ok(None);
+        }
+        // UDIV Wd/Xd, Wn/Xn, Wm/Xm (returns 0 on divide-by-zero per ARMv8 spec)
+        if (instr & 0x7FE0_FC00) == 0x1AC0_0800 {
+            let sf = (instr >> 31) != 0;
+            let rm = (instr >> 16) & 31;
+            let rn = (instr >> 5) & 31;
+            let rd = instr & 31;
+            self.load_rcx(rm, sf);
+            if sf {
+                self.bytes(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+            } else {
+                self.bytes(&[0x85, 0xC9]); // test ecx, ecx
+            }
+            // jz .div_zero
+            let jz_pos = self.buf.len();
+            self.bytes(&[0x74, 0x00]);
+            self.load_rax(rn, sf, false);
+            self.bytes(&[0x31, 0xD2]); // xor edx, edx
+            if sf {
+                self.bytes(&[0x48, 0xF7, 0xF1]); // div rcx
+            } else {
+                self.bytes(&[0xF7, 0xF1]); // div ecx
+            }
+            let jmp_done = self.buf.len();
+            self.bytes(&[0xEB, 0x00]);
+            // .div_zero:
+            let dz_off = self.buf.len();
+            self.buf[jz_pos + 1] = (dz_off - (jz_pos + 2)) as u8;
+            self.bytes(&[0x31, 0xC0]); // xor eax, eax
+            let done_off = self.buf.len();
+            self.buf[jmp_done + 1] = (done_off - (jmp_done + 2)) as u8;
+            self.store_rax(rd, sf, false);
+            return Ok(None);
         }
         // B.cond
         if (instr & 0xFF00_0010) == 0x5400_0000 {
@@ -1823,6 +1894,7 @@ impl JitCache {
                 } else if (ins & 0xFC00_0000) == 0x1400_0000
                     || (ins & 0xFC00_0000) == 0x9400_0000
                     || (ins & 0xFFFF_FC1F) == 0xD61F_0000
+                    || (ins & 0xFFFF_FC1F) == 0xD63F_0000
                     || (ins & 0xFFFF_FC1F) == 0xD65F_0000
                     || (ins & 0x7E00_0000) == 0x3600_0000
                 {
