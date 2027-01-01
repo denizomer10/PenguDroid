@@ -18,8 +18,6 @@ pub type PointerWrapperFn = Box<dyn FnMut(usize, &str) -> Option<usize>>;
 pub(crate) struct IndexedClass {
     dex: usize,
     class: usize,
-    direct: HashMap<String, HashMap<String, usize>>,
-    virtual_methods: HashMap<String, HashMap<String, usize>>,
 }
 
 pub struct Vm {
@@ -107,19 +105,12 @@ impl Vm {
         let di = self.dexes.len();
         let mut indexed = Vec::with_capacity(dex.classes.len());
         for (ci, class) in dex.classes.iter().enumerate() {
-            let index_methods = |methods: &[EncodedMethod]| -> Result<HashMap<String, HashMap<String, usize>>, String> {
-                let mut index: HashMap<String, HashMap<String, usize>> = HashMap::new();
-                for (i, method) in methods.iter().enumerate() {
-                    let id = dex.methods.get(method.method_idx).ok_or("invalid encoded method index")?;
-                    index.entry(id.name.clone()).or_default().entry(id.descriptor.clone()).or_insert(i);
+            for method in class.direct_methods.iter().chain(class.virtual_methods.iter()) {
+                if method.method_idx >= dex.methods.len() {
+                    return Err("invalid encoded method index".into());
                 }
-                Ok(index)
-            };
-            indexed.push((class.name.clone(), IndexedClass {
-                dex: di, class: ci,
-                direct: index_methods(&class.direct_methods)?,
-                virtual_methods: index_methods(&class.virtual_methods)?,
-            }));
+            }
+            indexed.push((class.name.clone(), IndexedClass { dex: di, class: ci }));
         }
         for (name, index) in indexed {
             if !self.classes.contains_key(&name) {
@@ -202,15 +193,19 @@ impl Vm {
             }
             depth += 1;
             if let Some((di, cls)) = self.find_class(&cname) {
-                let index = self.classes.get(&cname)?;
-                let (first, second, first_methods, second_methods) = if is_virtual {
-                    (&index.virtual_methods, &index.direct, &cls.virtual_methods, &cls.direct_methods)
+                let dex = &self.dexes[di];
+                let (first_methods, second_methods) = if is_virtual {
+                    (&cls.virtual_methods, &cls.direct_methods)
                 } else {
-                    (&index.direct, &index.virtual_methods, &cls.direct_methods, &cls.virtual_methods)
+                    (&cls.direct_methods, &cls.virtual_methods)
                 };
-                for (map, methods) in [(first, first_methods), (second, second_methods)] {
-                    if let Some(&i) = map.get(name).and_then(|overloads| overloads.get(descriptor)) {
-                        return Some((di, cname, methods[i].clone()));
+                for methods in [first_methods, second_methods] {
+                    for method in methods {
+                        if let Some(id) = dex.methods.get(method.method_idx) {
+                            if id.name == name && id.descriptor == descriptor {
+                                return Some((di, cname, method.clone()));
+                            }
+                        }
                     }
                 }
                 cur = cls.superclass.clone();
