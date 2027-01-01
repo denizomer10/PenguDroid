@@ -228,7 +228,7 @@ impl FastImport {
             "memset" | "__memset_chk" => Self::Memset,
             "strcmp" => Self::Strcmp,
             "strlen" => Self::Strlen,
-            "free" | "__cxa_atexit" | "__cxa_finalize" | "__cxa_thread_atexit"
+            "__cxa_atexit" | "__cxa_finalize" | "__cxa_thread_atexit"
             | "__cxa_guard_release" | "__cxa_guard_abort" | "__cxa_end_catch"
             | "pthread_mutex_init" | "pthread_mutex_destroy"
             | "pthread_mutexattr_init" | "pthread_mutexattr_settype" | "pthread_mutexattr_destroy" => Self::Noop0,
@@ -259,6 +259,8 @@ pub struct Runtime {
     kept_cstrings: Vec<std::ffi::CString>,
     method_sigs: HashMap<u64, String>,
     alloc_sizes: HashMap<u64, u64>,
+    free_small: [Vec<u64>; 13],
+    free_large: Vec<(u64, u64)>,
     host_libs: HashMap<u64, String>,
     next_host_lib: u64,
     window_map: HashMap<u64, u64>,
@@ -344,8 +346,54 @@ fn crc32_ieee(crc: u32, data: &[u8]) -> u32 {
     !c
 }
 
+enum AssetBacking {
+    Memory(Vec<u8>),
+    FileSlice {
+        file: std::fs::File,
+        base: u64,
+        len: usize,
+    },
+}
+
+impl AssetBacking {
+    fn len(&self) -> usize {
+        match self {
+            AssetBacking::Memory(v) => v.len(),
+            AssetBacking::FileSlice { len, .. } => *len,
+        }
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        match self {
+            AssetBacking::Memory(v) => v.len() as u64,
+            AssetBacking::FileSlice { .. } => 0,
+        }
+    }
+
+    fn read_slice(&self, pos: usize, count: usize) -> Vec<u8> {
+        let n = count.min(self.len().saturating_sub(pos));
+        if n == 0 {
+            return Vec::new();
+        }
+        match self {
+            AssetBacking::Memory(v) => v[pos..pos + n].to_vec(),
+            AssetBacking::FileSlice { file, base, .. } => {
+                use std::os::unix::fs::FileExt;
+                let mut buf = vec![0u8; n];
+                let got = file.read_at(&mut buf, base + pos as u64).unwrap_or(0);
+                buf.truncate(got);
+                buf
+            }
+        }
+    }
+
+    fn read_all(&self) -> Vec<u8> {
+        self.read_slice(0, self.len())
+    }
+}
+
 struct AssetState {
-    data: Vec<u8>,
+    data: AssetBacking,
     pos: usize,
     buffer_guest: u64,
     name: String,
@@ -411,21 +459,28 @@ fn zip_read_central_dir(path: &std::path::Path) -> Option<Vec<ZipEntryInfo>> {
     Some(out)
 }
 
-fn zip_extract_entry(path: &std::path::Path, entry: &ZipEntryInfo) -> Option<Vec<u8>> {
+fn zip_open_entry(path: &std::path::Path, entry: &ZipEntryInfo) -> Option<AssetBacking> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(entry.local_offset)).ok()?;
     let mut hdr = [0u8; 30];
     f.read_exact(&mut hdr).ok()?;
     if hdr[0..4] != [0x50, 0x4b, 0x03, 0x04] { return None; }
-    let name_len = (hdr[26] as usize) | ((hdr[27] as usize) << 8);
-    let extra_len = (hdr[28] as usize) | ((hdr[29] as usize) << 8);
-    f.seek(SeekFrom::Current((name_len + extra_len) as i64)).ok()?;
+    let name_len = (hdr[26] as u64) | ((hdr[27] as u64) << 8);
+    let extra_len = (hdr[28] as u64) | ((hdr[29] as u64) << 8);
+    let data_base = entry.local_offset + 30 + name_len + extra_len;
+    if entry.method == 0 {
+        return Some(AssetBacking::FileSlice {
+            file: f,
+            base: data_base,
+            len: entry.comp_size as usize,
+        });
+    }
+    f.seek(SeekFrom::Start(data_base)).ok()?;
     let mut comp = vec![0u8; entry.comp_size as usize];
     f.read_exact(&mut comp).ok()?;
     match entry.method {
-        0 => Some(comp),
-        8 => miniz_oxide::inflate::decompress_to_vec(&comp).ok(),
+        8 => miniz_oxide::inflate::decompress_to_vec(&comp).ok().map(AssetBacking::Memory),
         _ => None,
     }
 }
@@ -549,6 +604,8 @@ impl Runtime {
             kept_cstrings: Vec::new(),
             method_sigs: HashMap::new(),
             alloc_sizes: HashMap::new(),
+            free_small: std::array::from_fn(|_| Vec::new()),
+            free_large: Vec::new(),
             host_libs: HashMap::new(),
             next_host_lib: 1,
             window_map: HashMap::new(),
@@ -669,16 +726,72 @@ impl Runtime {
         self.guest_ranges_dirty = true;
     }
 
+    #[inline]
+    fn size_class(size: u64) -> Option<(usize, u64)> {
+        if size > 65536 {
+            return None;
+        }
+        let cap = size.max(16).next_power_of_two();
+        let idx = cap.trailing_zeros() as usize - 4;
+        Some((idx, cap))
+    }
+
     fn alloc_guest(&mut self, size: u64, align: u64) -> Result<u64, String> {
-        let align = align.max(1);
-        let at = self.heap_next.next_multiple_of(align);
-        let size = size.max(1);
+        let req = size.max(1);
+        let align_eff = align.max(1);
+        if align_eff <= 16 {
+            if let Some((idx, cap)) = Self::size_class(req) {
+                if let Some(at) = self.free_small[idx].pop() {
+                    // Zero recycled small blocks so callers that implicitly relied on
+                    // fresh bump-allocator zero pages never read stale pointers/flags.
+                    let _ = self.memory.zero_range(at, cap);
+                    self.alloc_sizes.insert(at, cap);
+                    return Ok(at);
+                }
+                let at = self.heap_next.next_multiple_of(16);
+                self.memory
+                    .allocate_range(at, cap)
+                    .map_err(|e| format!("guest alloc {cap} at 0x{at:x}: {e}"))?;
+                self.heap_next = at + cap;
+                self.alloc_sizes.insert(at, cap);
+                return Ok(at);
+            } else {
+                let mut best: Option<(usize, u64)> = None;
+                for (i, &(_, cap)) in self.free_large.iter().enumerate() {
+                    if cap >= req && (best.is_none() || cap < best.unwrap().1) {
+                        best = Some((i, cap));
+                    }
+                }
+                if let Some((i, cap)) = best {
+                    let (at, _) = self.free_large.swap_remove(i);
+                    self.alloc_sizes.insert(at, cap);
+                    return Ok(at);
+                }
+            }
+        }
+        let alloc_size = if req > 65536 { req.next_multiple_of(4096) } else { req.max(16).next_power_of_two() };
+        let at = self.heap_next.next_multiple_of(align_eff.max(16));
         self.memory
-            .allocate_range(at, size)
-            .map_err(|e| format!("guest alloc {size} at 0x{at:x}: {e}"))?;
-        self.heap_next = at + size.next_multiple_of(16);
-        self.alloc_sizes.insert(at, size);
+            .allocate_range(at, alloc_size)
+            .map_err(|e| format!("guest alloc {alloc_size} at 0x{at:x}: {e}"))?;
+        self.heap_next = at + alloc_size;
+        self.alloc_sizes.insert(at, alloc_size);
         Ok(at)
+    }
+
+    fn free_guest(&mut self, ptr: u64) {
+        if ptr == 0 {
+            return;
+        }
+        if let Some(cap) = self.alloc_sizes.remove(&ptr) {
+            if let Some((idx, _)) = Self::size_class(cap) {
+                self.free_small[idx].push(ptr);
+            } else {
+                self.free_large.push((ptr, cap));
+            }
+            return;
+        }
+        let _ = self.shared_alloc.free(ptr);
     }
 
     fn import_stub(&mut self, name: &str) -> u64 {
@@ -1488,6 +1601,8 @@ impl Runtime {
         let jit_enabled = use_jit();
         let trace_tick = trace_tick();
         let jit_stats = std::env::var_os("PENGUDROID_ARM64_JIT_STATS").is_some();
+        let mem_stats = std::env::var_os("PENGUDROID_MEM_STATS").is_some();
+        let mut mem_stats_last = std::time::Instant::now();
         let miss_hist_on = std::env::var_os("PENGUDROID_ARM64_MISS_HIST").is_some();
         let mut miss_hist: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
         let mut miss_pc_hist: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -1632,6 +1747,22 @@ impl Runtime {
                     eprintln!(
                         "[jit-stats] tid={} pc=0x{:x} x13=0x{:x} compiled={} exec={} misses={} jit_insns={} interp_insns={}",
                         self.current_tid, cpu.pc, cpu.x(13), jit_cache.compiled_blocks, jit_cache.executed_blocks, jit_misses, jit_insns, interp_insns
+                    );
+                }
+                if mem_stats && mem_stats_last.elapsed() >= std::time::Duration::from_secs(1) {
+                    mem_stats_last = std::time::Instant::now();
+                    let pages = self.memory.page_count();
+                    let pages_mb = (pages * 4096) as f64 / (1024.0 * 1024.0);
+                    let heap_mb = self.heap_next.saturating_sub(HEAP_BASE) as f64 / (1024.0 * 1024.0);
+                    let alloc_live_cnt = self.alloc_sizes.len();
+                    let alloc_live_mb: f64 = self.alloc_sizes.values().copied().sum::<u64>() as f64 / (1024.0 * 1024.0);
+                    let shared_mb = self.shared_alloc.used_bytes() as f64 / (1024.0 * 1024.0);
+                    let assets_cnt = self.assets_map.len();
+                    let assets_mb: f64 = self.assets_map.values().map(|a| a.data.resident_bytes()).sum::<u64>() as f64 / (1024.0 * 1024.0);
+                    let zip_cnt: usize = self.zip_cache.values().map(|v| v.len()).sum();
+                    eprintln!(
+                        "[mem-stats] pages={pages} ({pages_mb:.1}MB) heap_bump={heap_mb:.1}MB alloc_live={alloc_live_cnt} ({alloc_live_mb:.1}MB) shared={shared_mb:.1}MB assets={assets_cnt} ({assets_mb:.1}MB) zip_entries={zip_cnt} jit_blocks={}",
+                        jit_cache.compiled_blocks
                     );
                 }
                 if trace_progress {
@@ -2993,7 +3124,7 @@ impl Runtime {
         out
     }
 
-    fn find_asset(&mut self, filename: &str) -> Option<Vec<u8>> {
+    fn find_asset(&mut self, filename: &str) -> Option<AssetBacking> {
         let f = filename.trim_start_matches('/');
         let f = f.strip_prefix("./").unwrap_or(f);
         let candidates = [format!("assets/{f}"), f.to_string()];
@@ -3024,7 +3155,7 @@ impl Runtime {
                     if std::env::var_os("PENGUDROID_ARM64_TRACE_IMPORTS").is_some() {
                         eprintln!("[pengudroid-arm64] AAsset open hit: {filename}");
                     }
-                    return zip_extract_entry(&apk, entry);
+                    return zip_open_entry(&apk, entry);
                 }
             }
         }
@@ -3702,6 +3833,9 @@ impl Runtime {
             "calloc" => {
                 let size = arg(0, cpu).saturating_mul(arg(1, cpu));
                 let addr = self.alloc_guest(size, 16)?;
+                if size > 0 {
+                    let _ = self.memory.zero_range(addr, size);
+                }
                 cpu.set_x(0, addr);
             }
             "realloc" => {
@@ -3709,13 +3843,16 @@ impl Runtime {
                 let size = gpr[1];
                 let addr = self.alloc_guest(size, 16)?;
                 if old != 0 {
-                    let old_size = self.alloc_sizes.get(&old).copied().unwrap_or(0);
+                    let old_size = self.alloc_sizes.get(&old).copied()
+                        .or_else(|| self.shared_alloc.size_of(old))
+                        .unwrap_or(0);
                     let copy = old_size.min(size) as usize;
                     if copy > 0 {
                         if let Ok(bytes) = self.memory.read_slice(old, copy) {
                             let _ = self.memory.write_bytes(addr, &bytes);
                         }
                     }
+                    self.free_guest(old);
                 }
                 cpu.set_x(0, addr);
             }
@@ -3825,7 +3962,11 @@ impl Runtime {
                 self.yield_requested = true;
                 cpu.set_x(0, 0);
             }
-            "free" | "__cxa_atexit" | "__cxa_finalize" | "__cxa_thread_atexit"
+            "free" => {
+                self.free_guest(gpr[0]);
+                cpu.set_x(0, 0);
+            }
+            "__cxa_atexit" | "__cxa_finalize" | "__cxa_thread_atexit"
             | "__cxa_guard_release" | "__cxa_guard_abort" | "__cxa_end_catch"
             | "pthread_mutex_init"
             | "pthread_mutex_destroy"
@@ -5159,8 +5300,8 @@ impl Runtime {
                 let count = gpr[2] as usize;
                 let (n, bytes) = match self.assets_map.get_mut(&asset) {
                     Some(st) => {
-                        let n = count.min(st.data.len().saturating_sub(st.pos));
-                        let b = st.data[st.pos..st.pos + n].to_vec();
+                        let b = st.data.read_slice(st.pos, count);
+                        let n = b.len();
                         st.pos += n;
                         (n, b)
                     }
@@ -5210,7 +5351,7 @@ impl Runtime {
                 let mut result = 0u64;
                 let need_copy: Option<Vec<u8>> = match self.assets_map.get(&asset) {
                     Some(st) => {
-                        if st.buffer_guest != 0 { Some(Vec::new()) } else { Some(st.data.clone()) }
+                        if st.buffer_guest != 0 { Some(Vec::new()) } else { Some(st.data.read_all()) }
                     }
                     None => None,
                 };

@@ -1959,6 +1959,18 @@ pub unsafe extern "C" fn eglMakeCurrent(
             return EGL_FALSE;
         }
     }
+    if !ctx.is_null() && (std::env::var_os("PENGUDROID_MEM_STATS").is_some() || std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some()) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            if let Some(gs) = host.gl_get_string {
+                let s = |id: u32| -> String {
+                    let p = gs(id);
+                    if p.is_null() { "<null>".into() } else { std::ffi::CStr::from_ptr(p.cast()).to_string_lossy().into_owned() }
+                };
+                eprintln!("[gleshim-gl] vendor='{}' renderer='{}' version='{}'", s(0x1F00), s(0x1F01), s(0x1F02));
+            }
+        }
+    }
     EGL_TRUE
 }
 

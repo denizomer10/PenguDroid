@@ -341,6 +341,11 @@ pub fn launch(args: &[String]) -> i32 {
 
     let prefix = prefix_arg
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("PENGUDROID_PREFIX")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| default_prefix(&info.package));
     let env = match create_prefix(&prefix, &info.package) {
         Ok(e) => e,

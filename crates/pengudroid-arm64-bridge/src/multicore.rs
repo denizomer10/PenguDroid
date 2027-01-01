@@ -134,13 +134,19 @@ fn worker_dispatch_import(
         "calloc" => {
             let sz = x0.saturating_mul(x1).max(1);
             if let Some(addr) = alloc.alloc(sz, 16) {
-                let _ = mem.map_zero(addr, sz);
+                let _ = mem.zero_range(addr, sz);
                 cpu.set_x(0, addr);
             } else {
                 cpu.set_x(0, 0);
             }
         }
-        "free" | "pthread_mutex_init" | "pthread_mutex_destroy"
+        "free" => {
+            if x0 != 0 {
+                alloc.free(x0);
+            }
+            cpu.set_x(0, 0);
+        }
+        "pthread_mutex_init" | "pthread_mutex_destroy"
         | "pthread_cond_init" | "pthread_cond_destroy" | "pthread_condattr_init"
         | "pthread_condattr_destroy" | "pthread_setname_np" | "prctl"
         | "setpriority" | "sched_setscheduler" | "pthread_detach" => {
@@ -749,28 +755,118 @@ impl SharedSync {
     }
 }
 
-/// Thread-safe bump allocator carved out of a dedicated guest virtual range
-/// so multicore worker threads can service `malloc`/`calloc` without contending
-/// with `tid=1`'s runtime state.
+/// Thread-safe size-class freelist + bump allocator carved out of a dedicated
+/// guest virtual range so multicore worker threads can service `malloc`/`calloc`/`free`
+/// without contending with `tid=1`'s runtime state.
+struct SharedAllocState {
+    cursor: u64,
+    end: u64,
+    sizes: HashMap<u64, u64>,
+    small_free: [Vec<u64>; 13], // power-of-two classes: 16..=65536 bytes
+    large_free: Vec<(u64, u64)>, // (addr, cap) for > 64 KiB
+    freed_bytes: u64,
+}
+
 pub struct SharedAlloc {
-    state: Mutex<(u64, u64)>, // (cursor, end)
+    base: u64,
+    state: Mutex<SharedAllocState>,
 }
 
 impl SharedAlloc {
     pub fn new(base: u64, size: u64) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new((base, base.saturating_add(size))) })
+        Arc::new(Self {
+            base,
+            state: Mutex::new(SharedAllocState {
+                cursor: base,
+                end: base.saturating_add(size),
+                sizes: HashMap::new(),
+                small_free: std::array::from_fn(|_| Vec::new()),
+                large_free: Vec::new(),
+                freed_bytes: 0,
+            }),
+        })
+    }
+
+    #[inline]
+    fn size_class(size: u64) -> Option<(usize, u64)> {
+        if size > 65536 {
+            return None;
+        }
+        let cap = size.max(16).next_power_of_two();
+        let idx = cap.trailing_zeros() as usize - 4;
+        Some((idx, cap))
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.state.lock().unwrap().cursor.saturating_sub(self.base)
+    }
+
+    pub fn size_of(&self, ptr: u64) -> Option<u64> {
+        self.state.lock().unwrap().sizes.get(&ptr).copied()
     }
 
     pub fn alloc(&self, size: u64, align: u64) -> Option<u64> {
         let mut st = self.state.lock().unwrap();
-        let align_mask = align.max(16) - 1;
-        let aligned = (st.0.saturating_add(align_mask)) & !align_mask;
-        let end = aligned.checked_add(size.max(1))?;
-        if end > st.1 {
+        let req = size.max(1);
+        let align_eff = align.max(16);
+        // Only serve from freelist when alignment is satisfied by 16-byte classes.
+        if align_eff <= 16 {
+            if let Some((idx, cap)) = Self::size_class(req) {
+                if let Some(ptr) = st.small_free[idx].pop() {
+                    st.sizes.insert(ptr, cap);
+                    return Some(ptr);
+                }
+                let align_mask = 15u64;
+                let aligned = (st.cursor.saturating_add(align_mask)) & !align_mask;
+                let end = aligned.checked_add(cap)?;
+                if end > st.end {
+                    return None;
+                }
+                st.cursor = end;
+                st.sizes.insert(aligned, cap);
+                return Some(aligned);
+            } else {
+                // Best-fit search in large_free (cap >= req, waste <= 2x + 64K)
+                let mut best: Option<(usize, u64)> = None;
+                for (i, &(_, cap)) in st.large_free.iter().enumerate() {
+                    if cap >= req && (best.is_none() || cap < best.unwrap().1) {
+                        best = Some((i, cap));
+                    }
+                }
+                if let Some((i, cap)) = best {
+                    let (ptr, _) = st.large_free.swap_remove(i);
+                    st.sizes.insert(ptr, cap);
+                    return Some(ptr);
+                }
+            }
+        }
+        let align_mask = align_eff - 1;
+        let aligned = (st.cursor.saturating_add(align_mask)) & !align_mask;
+        let alloc_size = if req > 65536 { req.next_multiple_of(4096) } else { req.max(16).next_power_of_two() };
+        let end = aligned.checked_add(alloc_size)?;
+        if end > st.end {
             return None;
         }
-        st.0 = end;
+        st.cursor = end;
+        st.sizes.insert(aligned, alloc_size);
         Some(aligned)
+    }
+
+    pub fn free(&self, ptr: u64) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        let Some(cap) = st.sizes.remove(&ptr) else {
+            return false;
+        };
+        st.freed_bytes += cap;
+        if let Some((idx, _)) = Self::size_class(cap) {
+            st.small_free[idx].push(ptr);
+        } else {
+            st.large_free.push((ptr, cap));
+        }
+        true
     }
 }
 

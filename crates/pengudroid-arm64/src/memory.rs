@@ -322,6 +322,31 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Zero `[addr, addr + size)` exactly without disturbing adjacent live
+    /// allocations that share the same 4 KiB page.
+    pub fn zero_range(&mut self, addr: u64, size: u64) -> Result<(), MemoryError> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.allocate_range(addr, size)?;
+        let end = addr.checked_add(size).ok_or(MemoryError::InvalidAddress(addr))?;
+        let mut cur = addr;
+        let pages = self.pages.read().unwrap();
+        while cur < end {
+            let page_addr = cur & !(PAGE_SIZE as u64 - 1);
+            let off = (cur - page_addr) as usize;
+            let n = (end - cur).min((PAGE_SIZE - off) as u64) as usize;
+            let page = pages.get(&page_addr).ok_or(MemoryError::Unmapped(page_addr))?;
+            // SAFETY: single-page range verified above; we hold `pages` read lock
+            // and this writes only the caller's owned `[cur, cur + n)` byte slice.
+            unsafe {
+                std::ptr::write_bytes(page.as_ptr().add(off) as *mut u8, 0, n);
+            }
+            cur += n as u64;
+        }
+        Ok(())
+    }
+
     /// Map `[addr, addr + size)` as zero-filled pages, zeroing any previously
     /// mapped pages in place (keeping backing `Box` pointers valid across
     /// concurrent `GuestMemory::share()` views).
